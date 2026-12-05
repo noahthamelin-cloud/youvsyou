@@ -249,6 +249,8 @@ wins).
 - **Form cue** button. Tap it for a one-liner: which muscle to focus on for
   mind-muscle connection, plus a single technique cue. Hidden by default so it is
   there when you want it and out of the way when you do not.
+- **Form cue** button also carries **warm-up guidance** on the big compounds
+  (bench, squat, RDL, trap bar deadlift), as a ramp-up suggestion under the cue.
 - **RIR row** on each exercise: reps left in reserve on the final hard working
   set, warm-ups excluded. Optional, blank by default, one tap. Tapping the same
   chip again clears it. It feeds the coach export and nothing else.
@@ -268,7 +270,9 @@ Appears when you finish. Shows:
 - Number of new peaks, listed with the old number they beat
 - Sets logged, lifts completed, targets beaten
 - **Check-in**, four optional questions: energy 1-5, difficulty, performance
-  against expectation, and how you felt afterwards. One tap each, all skippable,
+  against expectation, and how you felt afterwards. **Hungover** sits under the
+  performance question as its own toggle, so a session can be marked both weaker
+  than expected and hungover, which is the pairing a coach needs to see. One tap each, all skippable,
   about ten seconds. Answers go into the coach export.
 - **Rate the pump** 1 to 10
 
@@ -361,6 +365,75 @@ tells you which part of the chain is broken:
 The health check is deliberately unauthenticated, because its job is to tell you
 what is wrong before you can prove who you are. It returns booleans only, never
 the passcode and never any workout data.
+
+---
+
+## 4b2. Points
+
+Every session scores points, and the only comparison is **this cycle against
+your last one**. The home screen shows your running total, the gap against where
+the previous cycle stood at the same day, which of the six lifting days you have
+hit, and how far along you are. Tap it for the full breakdown.
+
+### The formula follows the research, not a hunch
+
+| Earns | Points |
+|---|---|
+| A hard set, weighted by RIR | 12 |
+| A compound set at 6 reps or fewer | 3 more |
+| Beating a lift's last result | 25 |
+| Beating its all-time best | 40 more |
+| Finishing a session | 40 |
+| Check-in | 5 |
+| **All six lifting days in one cycle** | **250** |
+| Cardio session | 30 |
+| Core or recovery routine | 40 |
+| Rest day | 10 |
+
+RIR weighting: 0-2 RIR counts as a full hard set, 3 RIR counts 0.85, 4+ counts
+0.65, and an unrecorded RIR counts 0.85.
+
+**Why it is shaped this way.** Hard sets per muscle per week has the strongest
+and most consistent dose-response relationship with hypertrophy, with a step up
+past roughly 10 sets a muscle a week and diminishing returns past about 20. So
+sets are the currency.
+
+Hypertrophy is largely load-independent while maximal strength is strongly
+load-dependent, so heavy work earns its own small bonus rather than being paid
+twice through tonnage. And proximity to failure matters for growth but barely
+for strength, so each set is weighted by RIR instead of all sets counting alike.
+
+**Two things were removed.** Tonnage, because paying per kilogram moved rewards
+picking heavy exercises rather than training hard: it made one squat set worth
+about eight lateral raise sets when for growth they are worth roughly the same.
+And the self-rated difficulty multiplier, because RIR already measures effort,
+measures it per set, and is much harder to inflate.
+
+**The first time you log a lift is a baseline and scores no bonus.** Counting it
+as a personal best would inflate your opening cycle and make the next one look
+like a collapse.
+
+### The rotation
+
+Completing all six lifting days inside one cycle is worth **250**. Recovery days,
+abs and cardio are bonuses on top and never gate it, so taking a day off when
+you are sore or ill costs you nothing against the rotation.
+
+### Hard sets by muscle
+
+The points screen shows RIR-weighted hard sets per muscle group across the cycle,
+against the 10 to 20 band the research points to. A muscle worked indirectly
+counts as half a set, the fractional-counting convention used in the volume
+literature. The primary muscle is whichever is named first in that exercise's
+form cue, so a glute-focused back extension counts toward glutes while an RDL
+counts toward hamstrings.
+
+This is the part that tells you something the session score cannot, like whether
+calves are quietly getting four sets a cycle while chest gets twenty-one.
+
+Scores are **worked out from your logs every time a screen opens**, never stored.
+The whole history re-scores itself whenever the formula changes, and there is
+nothing to migrate.
 
 ---
 
@@ -493,6 +566,7 @@ Worth doing a **Download a backup file** first anyway, out of habit.
 | `app-circuits.js` | The timed routine engine. |
 | `app-extras.js` | Cardio, macros, macro import, history, calendar, bodyweight graph. |
 | `app-export.js` | Cycle derivation and the coach export. |
+| `app-points.js` | Scoring, the rotation bonus, muscle-group volume, and the points screen. Optional: if it fails to load the app still runs, just without the score card. |
 | `images/core/` | The eighteen movement images, one per filename in the routines. |
 | `netlify/functions/state.js` | The save endpoint. Reads and writes Netlify Blobs, checks the passcode. |
 | `netlify/functions/health.js` | The unauthenticated health check behind the diagnostics screen. |
@@ -551,6 +625,11 @@ exercise card in the app, which overrides the default and saves with your data.
   and shown in History but are not part of an 8-day cycle.
 - RIR is one value per exercise, not per set, by design. It records the final
   hard working set.
+- A set with no added weight records as bodyweight and is scored on its reps, so
+  progress during a bodyweight phase still counts and still has to be beaten.
+  Switching that exercise to loaded later starts a new progression.
+- Points are a motivation device. They are labelled as such in the coach export
+  so a trainer does not read them as a training metric.
 - The PPL program is built from the structure of the 8-day plan, not from
   anyone's prescribed weights. Every target is your own logged number or your
   own old spreadsheet figure.

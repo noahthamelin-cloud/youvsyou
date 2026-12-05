@@ -101,8 +101,11 @@ function xMins(ms){ return Math.round(ms / 60000) + ' min'; }
    implied that the person did not actually type. */
 function xSet(s){
   if(s.w == null || isNaN(s.w)) return (s.r || 0) + ' reps';
-  const u = s.u === 'kg' ? 'kg' : 'lb';
   const w = Math.round(Number(s.w) * 100) / 100;
+  // An explicit zero means no added load, which reads as bodyweight rather
+  // than as "0 kg", a number a coach would have to stop and interpret.
+  if(w === 0) return 'bodyweight' + (s.r ? ' x ' + s.r + ' reps' : '');
+  const u = s.u === 'kg' ? 'kg' : 'lb';
   return w + ' ' + u + (s.r ? ' x ' + s.r + ' reps' : '');
 }
 
@@ -118,13 +121,17 @@ function xCheckin(ci){
   if(ci.energy) bits.push('energy ' + ci.energy + '/5');
   if(ci.difficulty) bits.push('difficulty ' + (CI_TEXT.difficulty[ci.difficulty] || ci.difficulty));
   if(ci.performance) bits.push('performance ' + (CI_TEXT.performance[ci.performance] || ci.performance));
+  if(ci.hungover) bits.push('HUNGOVER');
   if(ci.feeling) bits.push('felt ' + (CI_TEXT.feeling[ci.feeling] || ci.feeling));
   return bits.length ? bits.join(' | ') : null;
 }
 
 /* ---------- the export itself ---------- */
 
+let EXPORT_SCORES = null;
+
 function formatCycle(c){
+  EXPORT_SCORES = (typeof computeScores === 'function') ? computeScores() : null;
   const L = [];
   const push = (...xs) => xs.forEach(x => L.push(x));   // must accept a spread
 
@@ -140,6 +147,15 @@ function formatCycle(c){
   push('Lifting days logged: ' + c.sessions.length + ' of 6');
   if(units.size) push('Weight units: ' + [...units].join(' and '));
   push('RIR = reps left in reserve on the final hard working set. Warm-ups excluded.');
+  push('Volume is weight x reps, summed, in the unit shown above.');
+  if(typeof scoreCycle === 'function' && EXPORT_SCORES){
+    const sc = scoreCycle(c, EXPORT_SCORES);
+    push('Rotation: ' + sc.rot.done + ' of 6 lifting days completed' + (sc.rot.complete ? ' (full rotation)' : ''));
+    const mus = Object.keys(sc.muscles).sort((a,b) => sc.muscles[b] - sc.muscles[a]);
+    if(mus.length) push('Hard sets this cycle (RIR-weighted): ' +
+      mus.map(g => g + ' ' + (Math.round(sc.muscles[g]*10)/10)).join(', '));
+    push('Cycle score: ' + sc.total + ' pts. In-app motivation score, not a training metric.');
+  }
   push('Blank fields were not recorded. Nothing below is estimated.');
   push('');
 
@@ -166,10 +182,14 @@ function formatCycle(c){
       push('');
     } else {
       push('--- Cardio · ' + xDate(ev.date) + ' ---');
+      // Cardio is stored in mph and miles; show it in whichever unit the app
+      // is set to, the same as the lifting volume.
+      const metric = unit() === 'kg';
+      const KM = 1.609344;
       const bits = ['  ' + (ev.x.type || 'Cardio') + '  ' + ev.x.mins + ' min'];
-      if(ev.x.speed) bits.push(ev.x.speed + ' mph');
+      if(ev.x.speed) bits.push((Math.round((metric ? ev.x.speed * KM : ev.x.speed) * 10) / 10) + (metric ? ' km/h' : ' mph'));
       if(ev.x.incline != null && ev.x.incline !== '') bits.push(ev.x.incline + '% incline');
-      if(ev.x.dist) bits.push(ev.x.dist + ' mi');
+      if(ev.x.dist) bits.push((Math.round((metric ? ev.x.dist * KM : ev.x.dist) * 100) / 100) + (metric ? ' km' : ' mi'));
       push(bits.join('  |  '));
       if(ev.x.notes) push('  Note: ' + ev.x.notes);
       push('');
@@ -180,7 +200,24 @@ function formatCycle(c){
   const bw = (S.bw || []).filter(e => e.date >= c.start && e.date <= c.end);
   if(bw.length){
     push('--- Bodyweight ---');
-    bw.forEach(e => push('  ' + xShort(e.date) + '  ' + e.lb + ' lb'));
+    const bu = unit();
+    bw.forEach(e => push('  ' + xShort(e.date) + '  ' +
+      (bu === 'kg' ? Math.round(e.lb / 2.2046226218 * 10) / 10 : e.lb) + ' ' + bu));
+    push('');
+  }
+
+  // Days the person flagged a reason a session might read worse than it was.
+  const flagged = c.sessions.filter(s => s.sess.checkin &&
+    (s.sess.checkin.hungover || s.sess.checkin.feeling === 'pain'));
+  if(flagged.length){
+    push('--- Context ---');
+    flagged.forEach(s => {
+      const day = PPL.days[s.dayIdx] || { n:'?', name:'Session' };
+      const why = [];
+      if(s.sess.checkin.hungover) why.push('hungover');
+      if(s.sess.checkin.feeling === 'pain') why.push('unusual pain or discomfort');
+      push('  Day ' + day.n + ' ' + day.name + ' (' + xShort(s.date) + '): reported ' + why.join(' and '));
+    });
     push('');
   }
 
@@ -210,7 +247,7 @@ function formatLift(entry){
   const logged = sess.logged || {};
   const programmed = day.exercises || [];
   const seen = {};
-  let totalWork = 0, totalSets = 0;
+  let totalWorkLb = 0, totalSets = 0;
 
   programmed.forEach(ex => {
     const sets = logged[ex.name];
@@ -221,7 +258,7 @@ function formatLift(entry){
       totalSets++;
       if(st.w != null && !isNaN(st.w) && st.r) {
         const lb = (st.u === 'kg') ? Number(st.w) * 2.2046226218 : Number(st.w);
-        totalWork += lb * Number(st.r);
+        totalWorkLb += lb * Number(st.r);
       }
     });
   });
@@ -234,7 +271,7 @@ function formatLift(entry){
       totalSets++;
       if(st.w != null && !isNaN(st.w) && st.r){
         const lb = (st.u === 'kg') ? Number(st.w) * 2.2046226218 : Number(st.w);
-        totalWork += lb * Number(st.r);
+        totalWorkLb += lb * Number(st.r);
       }
     });
   });
@@ -246,8 +283,16 @@ function formatLift(entry){
     if(skipped.length) out.push('Skipped: ' + skipped.join(', '));
   }
 
+  // Report volume in whichever unit the app is set to, and say which it is.
+  // It was previously computed in pounds and always labelled lb, which read as
+  // wrong for anyone logging in kilograms.
+  const u = unit();
+  const vol = u === 'kg' ? totalWorkLb / 2.2046226218 : totalWorkLb;
   out.push('Session totals: ' + totalSets + ' working sets, ' +
-    Math.round(totalWork).toLocaleString('en-US') + ' total work (weight x reps, lb)');
+    Math.round(vol).toLocaleString('en-US') + ' total volume (weight x reps, ' + u + ')');
+
+  const sc = EXPORT_SCORES && EXPORT_SCORES[entry.key];
+  if(sc) out.push('Session score: ' + sc.total + ' pts');
   out.push('');
   return out;
 }

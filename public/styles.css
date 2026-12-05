@@ -510,3 +510,83 @@
 .export-pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;line-height:1.55;
   color:var(--ink);white-space:pre;overflow-x:auto;margin:0;max-height:420px;overflow-y:auto;
   -webkit-overflow-scrolling:touch;user-select:text;-webkit-user-select:text;}
+
+/* --- warm-up note inside the cue panel --- */
+.cue-warm{font-size:12px;line-height:1.5;color:var(--muted);margin-top:8px;padding-top:8px;
+  border-top:1px solid var(--line);}
+.cue-warm b{color:var(--warn);font-weight:700;letter-spacing:.04em;text-transform:uppercase;font-size:10px;
+  display:block;margin-bottom:3px;}
+
+/* --- score card on the home screen --- */
+.score-card{display:block;width:100%;text-align:left;background:linear-gradient(160deg,#101a16,#15171c);
+  border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:6px;}
+.sc-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;}
+.sc-label{font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:12px;letter-spacing:.12em;
+  text-transform:uppercase;color:var(--muted);}
+.sc-day{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);}
+.sc-total{font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:42px;line-height:1;color:var(--ink);}
+.sc-total small{font-size:14px;color:var(--muted);margin-left:6px;font-weight:700;}
+.sc-cmp{display:flex;align-items:baseline;gap:7px;margin-top:7px;flex-wrap:wrap;}
+.sc-arrow{font-size:12px;}
+.sc-diff{font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:17px;}
+.sc-cmp.up .sc-arrow,.sc-cmp.up .sc-diff{color:var(--win);}
+.sc-cmp.down .sc-arrow,.sc-cmp.down .sc-diff{color:var(--warn);}
+.sc-vs{font-size:11px;color:var(--muted);}
+.sc-bar{height:5px;background:var(--panel-2);border-radius:3px;overflow:hidden;margin-top:12px;}
+.sc-fill{height:100%;background:var(--win);border-radius:3px;transition:width .5s;}
+.sc-foot{font-size:10px;color:var(--dim);margin-top:5px;}
+
+/* --- points screen --- */
+.bar-chart{display:flex;align-items:flex-end;gap:9px;height:150px;}
+.bar-col{flex:1;display:flex;flex-direction:column;align-items:center;height:100%;}
+.bar-val{font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:11px;color:var(--muted);margin-bottom:4px;}
+.bar-track{flex:1;width:100%;display:flex;align-items:flex-end;}
+.bar-fill{width:100%;background:var(--panel-2);border:1px solid var(--line);border-radius:6px 6px 0 0;min-height:4px;}
+.bar-fill.cur{background:var(--win);border-color:var(--win);}
+.bar-lbl{font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:12px;color:var(--dim);margin-top:6px;}
+.pt-row{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-top:1px solid var(--line);}
+.pt-row:first-child{border-top:none;}
+.pt-lbl{font-family:'Barlow Condensed',sans-serif;font-weight:700;font-size:14px;text-transform:uppercase;
+  letter-spacing:.03em;color:var(--ink);}
+.pt-date{font-size:10.5px;color:var(--dim);margin-top:2px;}
+.pt-val{font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:19px;color:var(--win);}
+.sum-line.score span:last-child{font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:17px;color:var(--win);}
+
+/* --- quick log is four tiles now --- */
+.tile-row{grid-template-columns:repeat(4,1fr);}
+.tile-name{font-size:13.5px;}
+.tile-sub{font-size:8.5px;}
+.tile.rest .tile-ico{filter:grayscale(1) brightness(1.6);}
+.tile.rest.on{border-color:var(--hold);background:linear-gradient(160deg,#0a2430,#15171c);}
+.tile.rest.on .tile-ico{filter:none;}
+
+/* --- independent check-in toggle --- */
+.chip.ci.solo{flex:0 0 auto;padding:9px 16px;}
+.ci-hint{font-size:10px;color:var(--dim);margin-left:9px;}
+.ci-block:has(.solo){display:flex;align-items:center;flex-wrap:wrap;gap:4px;}
+
+/* --- rotation pips --- */
+.rot-row{display:flex;gap:5px;margin-top:12px;}
+.rot-pip{flex:1;text-align:center;font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:9.5px;
+  letter-spacing:.06em;text-transform:uppercase;color:var(--dim);background:var(--panel-2);
+  border:1px solid var(--line);border-radius:6px;padding:5px 2px;}
+.rot-pip.on{background:var(--win);border-color:var(--win);color:#04130b;}
+.rot-grid{display:grid;gap:7px;}
+.rot-line{font-size:13px;color:var(--muted);}
+.rot-line.on{color:var(--ink);}
+.rot-tick{display:inline-block;width:16px;color:var(--dim);font-weight:700;}
+.rot-line.on .rot-tick{color:var(--win);}
+
+/* --- hard sets by muscle --- */
+.mus-row{display:flex;align-items:center;gap:10px;margin-bottom:9px;}
+.mus-name{flex:0 0 84px;font-size:11.5px;color:var(--muted);}
+.mus-track{flex:1;position:relative;height:9px;background:var(--panel-2);border-radius:5px;overflow:hidden;}
+.mus-floor{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--dim);opacity:.7;z-index:2;}
+.mus-fill{height:100%;border-radius:5px;}
+.mus-fill.under{background:var(--warn);opacity:.65;}
+.mus-fill.in{background:var(--win);}
+.mus-fill.over{background:var(--hold);}
+.mus-n{flex:0 0 34px;text-align:right;font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:14px;}
+.mus-n.under{color:var(--warn);}
+.mus-n.in{color:var(--win);}
+.mus-n.over{color:var(--hold);}

@@ -42,7 +42,7 @@ const PROGRAMS = {
 
 function blankState(){
   return {
-    v: 3,
+    v: 4,
     program: 'ppl',
     units: 'lb',
     pos: { foundation:{ m:0, w:3, d:0 }, ppl:{ d:0 } },
@@ -74,6 +74,29 @@ function migrate(s){
     s.circuits = s.circuits || {};
     s.v = 3;
   }
+  if(s.v < 4){
+    // The Legs B machine was logged as Hack Squat and is now named Leverage
+    // Squat. History is keyed by exercise name, so the old entries are renamed
+    // rather than left orphaned, which would reset that lift's work-to-beat.
+    Object.keys(s.sessions || {}).forEach(k => {
+      const sess = s.sessions[k];
+      if(!sess) return;
+      if(sess.logged && sess.logged['Hack Squat'] && !sess.logged['Leverage Squat']){
+        sess.logged['Leverage Squat'] = sess.logged['Hack Squat'];
+        delete sess.logged['Hack Squat'];
+      }
+      if(sess.rir && sess.rir['Hack Squat'] !== undefined && sess.rir['Leverage Squat'] === undefined){
+        sess.rir['Leverage Squat'] = sess.rir['Hack Squat'];
+        delete sess.rir['Hack Squat'];
+      }
+    });
+    if(s.repOnly && Object.prototype.hasOwnProperty.call(s.repOnly, 'Hack Squat')){
+      s.repOnly['Leverage Squat'] = s.repOnly['Hack Squat'];
+      delete s.repOnly['Hack Squat'];
+    }
+    s.v = 4;
+  }
+
   const out = Object.assign(base, s);
   // guard against a half-written pos from any older build
   if(!out.pos || !out.pos.foundation) out.pos = base.pos;
@@ -286,16 +309,28 @@ function toggleRepOnly(name){
 }
 
 /* Work for one set. Weighted: pounds x reps. Rep-only: reps. */
+/* A set counts as recorded when it has reps, or weight, or both. An explicit
+   zero is a real entry: a bodyweight split squat is 0 kg x 10, not nothing.
+   With no added weight the reps themselves are the score, so progress during a
+   bodyweight phase still registers and still has to be beaten. */
+function hasWeight(s){ return s && s.w != null && !isNaN(s.w) && Number(s.w) > 0; }
+function isLogged(name, s){
+  if(!s) return false;
+  const reps = (s.r == null || isNaN(s.r)) ? 0 : Number(s.r);
+  return reps > 0 || hasWeight(s);
+}
+
 function setWork(name, s){
   const reps = (!s || s.r == null || isNaN(s.r) || s.r <= 0) ? 0 : Number(s.r);
   if(isRepOnly(name)) return reps;
   const lb = setLb(s);
-  if(lb <= 0) return 0;
+  if(lb <= 0) return reps;          // bodyweight: score the reps
   return lb * (reps || 1);
 }
 function setStr(name, s){
   if(!s) return '';
   if(isRepOnly(name)) return (s.r || 0) + ' reps';
+  if(!hasWeight(s)) return 'bodyweight' + (s.r ? ' x ' + s.r : '');
   const u = s.u === 'kg' ? 'kg' : 'lb';
   const shown = roundFor(fromLb(setLb(s), unit()), unit());
   return shown + ' ' + unit() + (s.r ? ' x ' + s.r : '');
@@ -438,6 +473,7 @@ function render(){
   else if(view === 'macros') renderMacros();
   else if(view === 'macroImport') renderMacroImport();
   else if(view === 'exportWorkouts') renderExport();
+  else if(view === 'points'){ if(typeof renderPoints === 'function') renderPoints(); else backHome(); }
   else if(view === 'history') renderHistory();
   else if(view === 'bwgraph') renderBWGraph();
   else if(view === 'calendar') renderCalendar();
@@ -665,6 +701,8 @@ function renderHome(){
 
     ${todayCard(cd, sessDone)}
 
+    ${typeof scoreCardHTML === 'function' ? scoreCardHTML() : ''}
+
     <div class="sect-label">Quick Log</div>
     <div class="tile-row">
       <button class="tile core" onclick="go('circuitList')">
@@ -676,6 +714,9 @@ function renderHome(){
       <button class="tile macro" onclick="go('macros')">
         <div class="tile-ico">◇</div><div class="tile-name">Macros</div>
         <div class="tile-sub">${macroTileSub()}</div></button>
+      <button class="tile rest ${dy.rest?'on':''}" onclick="toggleRest()">
+        <div class="tile-ico">🌿</div><div class="tile-name">Rest</div>
+        <div class="tile-sub">${dy.rest?'Logged ✓':'Keeps streak'}</div></button>
     </div>
 
     <div class="sect-label">Daily Check-In</div>
@@ -692,9 +733,6 @@ function renderHome(){
           <button class="track-opt ${dy.ate==='no'?'sel':''}" onclick="setAte('no')">No</button>
         </div>
       </div>
-    </div>
-    <div class="rest-row">
-      <button class="rest-btn ${dy.rest?'logged':''}" onclick="toggleRest()">🌿 ${dy.rest?'Active rest logged ✓ — streak safe':'Log active rest day'}</button>
     </div>
 
     ${bwStrip()}
@@ -915,7 +953,12 @@ function convFrom(src){
 
 function toggleWater(){ const dy = dayObj(); dy.water = !dy.water; touchStreak(); save(); render(); }
 function setAte(v){ const dy = dayObj(); dy.ate = dy.ate === v ? null : v; touchStreak(); save(); render(); }
-function toggleRest(){ const dy = dayObj(); dy.rest = !dy.rest; touchStreak(); save(); render(); }
+function toggleRest(){
+  const dy = dayObj();
+  dy.rest = !dy.rest;
+  touchStreak(); save(); render();
+  if(dy.rest) toast('Rest day logged', 'streak intact, recovery counts', 'green');
+}
 function markWorkoutDay(){ const dy = dayObj(); dy.workout = true; }
 
 function liveStreak(){
@@ -1066,6 +1109,7 @@ function renderSession(){
       <div class="cue-panel hidden" id="cue${ei}">
         <div class="cue-muscle">Feel it in: <b>${esc(meta[0])}</b></div>
         <div class="cue-text">${esc(meta[1])}</div>
+        ${meta[2] ? `<div class="cue-warm"><b>Warm-up</b> ${esc(meta[2])}</div>` : ''}
       </div>` : '';
 
     let rows = '';
@@ -1119,7 +1163,8 @@ function rirRow(name){
   const key = sessionKey();
   const cur = (S.sessions[key] && S.sessions[key].rir) ? S.sessions[key].rir[name] : undefined;
   const chips = [0,1,2,3,4].map(v =>
-    `<button class="rir-chip ${cur===v?'sel':''}" onclick="setRIR(decodeURIComponent('${encodeURIComponent(name)}'),${v})">${v===4?'4+':v}</button>`
+    `<button class="rir-chip ${cur===v?'sel':''}" data-rx="${esc(name)}" data-v="${v}"
+      onclick="setRIR(decodeURIComponent('${encodeURIComponent(name)}'),${v})">${v===4?'4+':v}</button>`
   ).join('');
   return `<div class="rir-row">
     <span class="rir-label">RIR<small>last hard set</small></span>
@@ -1135,7 +1180,13 @@ function setRIR(name, v){
   if(sess.rir[name] === v) delete sess.rir[name];   // tapping the same chip clears it
   else sess.rir[name] = v;
   save();
-  renderSession();
+  // Repaint just this exercise's chips. A full re-render would throw away the
+  // scroll position, which is the last thing you want mid-workout.
+  const cur = sess.rir[name];
+  document.querySelectorAll('.rir-chip').forEach(el => {
+    if(el.dataset.rx !== name) return;
+    el.classList.toggle('sel', Number(el.dataset.v) === cur);
+  });
 }
 
 function resultPlaceholder(t){
@@ -1191,7 +1242,7 @@ function rollup(ex){
     const wk = setWork(name, s);
     const mark = row.querySelector('.set-mark');
     row.classList.remove('won','held','under','peakset');
-    if(wk <= 0){ mark.innerHTML = '<span class="dot"></span>'; return; }
+    if(!isLogged(name, s)){ mark.innerHTML = '<span class="dot"></span>'; return; }
     if(wk > best){ best = wk; bestStr = setStr(name, s); }
     if(peak > 0 && wk > peak){ row.classList.add('peakset'); mark.textContent = '★'; }
     else if(target > 0 && wk > target){ row.classList.add('won'); mark.textContent = '▲'; }
@@ -1236,7 +1287,7 @@ function persistSession(){
     const sets = [];
     ex.querySelectorAll('.set-row:not(.head)').forEach(row => {
       const s = readRow(row, repMode);
-      if(setWork(name, s) > 0) sets.push(s);
+      if(isLogged(name, s)) sets.push(s);
     });
     if(sets.length) S.sessions[key].logged[name] = sets;
     else delete S.sessions[key].logged[name];
@@ -1252,7 +1303,7 @@ function refreshMeter(){
   exs.forEach(ex => {
     const name = decodeURIComponent(ex.dataset.name);
     const repMode = ex.dataset.rep === '1';
-    if([...ex.querySelectorAll('.set-row:not(.head)')].some(row => setWork(name, readRow(row, repMode)) > 0)) done++;
+    if([...ex.querySelectorAll('.set-row:not(.head)')].some(row => isLogged(name, readRow(row, repMode)))) done++;
   });
   const pct = Math.round(done/exs.length*100);
   const pe = document.getElementById('pct'), fe = document.getElementById('fill'), fb = document.getElementById('finishBtn');
@@ -1312,7 +1363,7 @@ function renderSummary(){
     </div>`).join('');
 
   const pumpChips = [1,2,3,4,5,6,7,8,9,10].map(n =>
-    `<button class="pump ${s.pump===n?'sel':''}" onclick="setPump(${n})">${n}</button>`).join('');
+    `<button class="pump ${s.pump===n?'sel':''}" data-v="${n}" onclick="setPump(${n})">${n}</button>`).join('');
 
   document.getElementById('app').innerHTML = `
     <div class="sum-wrap">
@@ -1336,6 +1387,7 @@ function renderSummary(){
       <div class="sum-line s4"><span>Started ${fmtTimeOfDay(s.startedAt)}</span><span>Finished ${fmtTimeOfDay(s.endedAt)}</span></div>
       <div class="sum-line s4"><span>${s.setCount} sets logged</span><span>${s.exLogged} of ${s.exTotal} lifts</span></div>
       <div class="sum-line s4"><span>Targets beaten</span><span style="color:var(--win)">${s.beaten}</span></div>
+      <div class="sum-line s4 score"><span>Points this session</span><span id="sumScore">${typeof previewScore === 'function' ? fmt(previewScore()) : '—'}</span></div>
 
       ${s.prs.length ? `<div class="sect-label s5" style="margin-top:22px">★ New Peaks</div>
         <div class="pr-card s5">${prRows}</div>` : ''}
@@ -1345,6 +1397,7 @@ function renderSummary(){
         ${ciRow('Energy', 'energy', [[1,'1'],[2,'2'],[3,'3'],[4,'4'],[5,'5']], 'exhausted to excellent')}
         ${ciRow('Difficulty', 'difficulty', [['easy','Easy'],['moderate','Moderate'],['hard','Hard'],['max','Maximum']])}
         ${ciRow('Performance', 'performance', [['stronger','Stronger'],['expected','As expected'],['weaker','Weaker']])}
+        ${ciToggle('hungover', 'Hungover', 'marks the session without changing the answer above')}
         ${ciRow('Feeling after', 'feeling', [['good','Good'],['exhausted','Exhausted'],['pain','Pain / discomfort']])}
       </div>
 
@@ -1361,7 +1414,8 @@ function renderSummary(){
 function ciRow(label, field, opts, hint){
   const cur = (summaryData.checkin || {})[field];
   const chips = opts.map(([v,txt]) =>
-    `<button class="chip ci ${cur===v?'sel':''}" onclick="setCheckin('${field}',${typeof v==='number'?v:`'${v}'`})">${esc(txt)}</button>`
+    `<button class="chip ci ${cur===v?'sel':''}" data-f="${field}" data-v="${esc(String(v))}"
+      onclick="setCheckin('${field}',${typeof v==='number'?v:`'${v}'`})">${esc(txt)}</button>`
   ).join('');
   return `<div class="ci-block">
     <div class="ci-label">${esc(label)}${hint?`<small>${esc(hint)}</small>`:''}</div>
@@ -1369,14 +1423,50 @@ function ciRow(label, field, opts, hint){
   </div>`;
 }
 
+/* Re-rendering the whole summary on every tap restarted its staggered
+   entrance animation, so each chip press blanked the screen and faded it back
+   in. Only the chips that changed are repainted now. */
+function paintChips(sel, isOn){
+  document.querySelectorAll(sel).forEach(el => {
+    el.classList.toggle('sel', isOn(el));
+  });
+}
+
+/* Sits under Performance but toggles on its own, so a session can be both
+   weaker than expected and hungover. Those two together are the whole point:
+   the dip and its reason, side by side. */
+function ciToggle(field, label, hint){
+  const on = !!(summaryData.checkin || {})[field];
+  return `<div class="ci-block">
+    <button class="chip ci solo ${on?'sel':''}" data-f="${field}" data-v="1"
+      onclick="toggleCheckin('${field}')">${esc(label)}</button>
+    <span class="ci-hint">${esc(hint)}</span>
+  </div>`;
+}
+
+function toggleCheckin(field){
+  summaryData.checkin = summaryData.checkin || {};
+  if(summaryData.checkin[field]) delete summaryData.checkin[field];
+  else summaryData.checkin[field] = true;
+  const on = !!summaryData.checkin[field];
+  paintChips('.chip.ci[data-f="'+field+'"]', () => on);
+  if(typeof paintScore === 'function') paintScore();
+}
+
 function setCheckin(field, v){
   summaryData.checkin = summaryData.checkin || {};
   if(summaryData.checkin[field] === v) delete summaryData.checkin[field];
   else summaryData.checkin[field] = v;
-  renderSummary();
+  const cur = summaryData.checkin[field];
+  paintChips('.chip.ci[data-f="'+field+'"]', el => String(el.dataset.v) === String(cur));
+  if(typeof paintScore === 'function') paintScore();
 }
 
-function setPump(n){ summaryData.pump = (summaryData.pump === n) ? null : n; renderSummary(); }
+function setPump(n){
+  summaryData.pump = (summaryData.pump === n) ? null : n;
+  paintChips('.pump', el => Number(el.dataset.v) === summaryData.pump);
+  if(typeof paintScore === 'function') paintScore();
+}
 
 function lockItIn(){
   const s = summaryData;
