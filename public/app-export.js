@@ -1,439 +1,95 @@
 /* ============================================================
-   You vs You - Workout review and export
-
-   Produces a plain-text YVY-WORKOUT v1 block for one 8-day PPL
-   cycle, for a coach to read or to paste into a chat for analysis.
-
-   Nothing here invents data. A field that was never recorded is
-   left out of the output rather than guessed at or zero-filled,
-   so an absent line means "not recorded", never "zero".
+   You vs You v4 - coaching export, YVY-WORKOUT v2
+   Plain text. Nothing is invented: a line that is missing means it
+   was not recorded, never that it was zero.
    ============================================================ */
+let EX = { scope:'rot', i:0, sid:null, from:'', to:'' };
+function openExport(scope, sid){ EX = { scope:scope || 'rot', i:0, sid:sid || null, from:dayStr(13), to:today() }; go('exportWorkouts'); }
 
-const CYCLE_LEN = 8;
-
-/* Date arithmetic on YYYY-MM-DD strings, done entirely in UTC.
-   Building a Date at local midnight and reading it back with toISOString
-   shifts the day by one in any timezone east or west of UTC, which would
-   quietly misdate every cycle boundary. */
-function addDays(iso, n){
-  const [y,m,d] = iso.split('-').map(Number);
-  const t = Date.UTC(y, m-1, d) + n * 86400000;
-  const x = new Date(t);
-  return x.getUTCFullYear() + '-' +
-    String(x.getUTCMonth()+1).padStart(2,'0') + '-' +
-    String(x.getUTCDate()).padStart(2,'0');
+function xSetLine(x, e, s, id, isLast){
+  const p = [setTxt(x, e)]; if(e.load === 'db' && x.w > 0) p[0] = p[0].replace(' DBs',' per dumbbell');
+  if(e.uni) p[0] += x.r2 !== undefined ? ' / ' + x.r2 + ' other side' : ' each side';
+  if(YC.typeOf(x) !== 'work') p.push(YC.TYPES[YC.typeOf(x)]);
+  if(x.rir !== undefined && x.rir !== null) p.push('RIR ' + (x.rir === 4 ? '4+' : x.rir));
+  else if(isLast && s.rir && s.rir[id] !== undefined) p.push('RIR ' + (s.rir[id] === 4 ? '4+' : s.rir[id]) + ' (final set)');
+  if(x.tech) p.push(YC.TECH[x.tech]); return p.join(' | ');
 }
-
-/* ---------- cycle derivation ----------
-   Sessions were never tagged with a cycle number, so cycles are
-   reconstructed from the day sequence: walking the PPL sessions in
-   date order, a new cycle begins whenever the day index stops moving
-   forward. That handles a repeated day, a skipped day, and a rotation
-   restarted mid-week without needing anything stored. */
-
-function buildCycles(){
-  const sessions = [];
-  Object.keys(S.sessions).forEach(key => {
-    if(key.indexOf('ppl:') !== 0) return;
-    const parts = key.split(':');
-    const dayIdx = parseInt(parts[1], 10);
-    const date = parts[2];
-    const sess = S.sessions[key];
-    if(isNaN(dayIdx) || !date) return;
-    if(!sess || (!sess.done && !Object.keys(sess.logged || {}).length)) return;
-    sessions.push({ key, dayIdx, date, sess });
+function xSession(s){
+  const L = [], c = s.checkin || {}, em = emphOf(s), day = PROGRAMS[s.prog] && PROGRAMS[s.prog].days ? s.dayIdx + 1 : null, pain = Object.values(S.pain).filter(p => p.sid === s.id);
+  L.push('--- ' + (day ? 'DAY ' + day + ' | ' : '') + sessTitle(s).toUpperCase() + ' ---');
+  if(day) L.push('Training emphasis: ' + em.charAt(0).toUpperCase() + em.slice(1)); L.push('Program: ' + (PROGRAMS[s.prog] ? PROGRAMS[s.prog].short.replace(' v1','') : s.prog) + ' ' + s.pv + (s.deload ? ' (deload)' : ''));
+  L.push('Session date: ' + (s.date ? longDate(s.date) : 'not recorded')); if(s.startedAt && s.finishedAt) L.push('Duration: ' + Math.round((s.finishedAt - s.startedAt)/60000) + ' min, started ' + fmtTimeOfDay(s.startedAt)); if(!s.done) L.push('Status: not finished');
+  L.push('Session ID: ' + s.id);
+  const ci = [c.energy && 'Energy ' + c.energy + '/5', c.difficulty && 'Difficulty ' + CI_TXT.difficulty[c.difficulty], c.performance && 'Performance ' + CI_TXT.performance[c.performance], c.feeling && 'Feeling after ' + CI_TXT.feeling[c.feeling], s.pump && 'Pump ' + s.pump + '/10'].filter(Boolean);
+  if(ci.length) L.push('Check-in: ' + ci.join(' | ')); if(contextFlags(s).length) L.push('Context: ' + contextFlags(s).join(', ').toUpperCase()); L.push('');
+  orderOf(s).forEach(id => {
+    const sets = s.logged[id] || []; if(!sets.length) return; const e = ex(id), rx = (s.rx || {})[id], work = sets.filter(YC.isWorking), v = YC.exVol(sets, e), rec = recordsFor(id, s.id), warm = sets.filter(x => YC.typeOf(x) === 'warm');
+    L.push(e.name.toUpperCase()); L.push('Exercise ID: ' + rid(id) + ' | weight means: ' + LOADS[e.load]); if(s.names && s.names[id] && s.names[id] !== e.name) L.push('Logged at the time as: ' + s.names[id]); if(s.subs && s.subs[id]) L.push('Substituted for: ' + exName(s.subs[id])); if(variOf(s, id)) L.push('Variation: ' + variOf(s, id));
+    L.push(rx ? 'Prescription: ' + rx.sets + ' x ' + (rx.reps || 'not set') + (rx.rir ? ' | target RIR ' + rx.rir : '') + (rx.ver ? ' | prescription ' + rx.ver : '') : 'Not in the plan');
+    const h = rx ? slotHistory(id, s.dayId, rx.reps, s.id) : [], pv = h[h.length-1];
+    if(pv) L.push('Previous comparable (' + shortDate(pv.date) + (pv.flags.length ? ', ' + pv.flags.join(' and ') : '') + '): ' + pv.sets.filter(YC.isWorking).map(x => setTxt(x, e)).join(', ')); else L.push('Previous comparable: none');
+    if(warm.length) L.push('Warm-up: ' + warm.map(x => setTxt(x, e)).join(', ')); L.push('Working sets:');
+    const other = sets.filter(x => YC.typeOf(x) !== 'warm'), lastW = work[work.length-1]; other.forEach((x,i) => L.push('  ' + (i+1) + '. ' + xSetLine(x, e, s, id, x === lastW)));
+    if(pv && rx){ const cm = YC.compare(sets, pv.sets, rx, e); if(cm.v !== null) L.push('Versus previous: ' + (cm.v > 0 ? 'better, ' : cm.v < 0 ? 'lower, ' : '') + cm.why); }
+    const now = perfStats(sets, rx, e), was = pv && now ? perfStats(pv.sets, pv.rx, e, now.kg) : null;
+    if(was && was.best && now.best) L.push('Best comparable set: ' + setTxt(was.best, e) + ' previous, ' + setTxt(now.best, e) + ' now');
+    if(now && now.kg) L.push('Total reps at ' + wTxt(now.kg) + ': ' + (was ? was.atKg + ' previous, ' : '') + now.atKg + ' now');
+    if(now && now.inRange !== null) L.push('Sets in range: ' + now.inRange + ' of ' + now.n + ', at the top of it: ' + now.atTop + ' | average ' + YC.r1(now.avg) + ' reps');
+    L.push(v.vol !== null ? 'Exercise volume: ' + volTxt(v.vol) : 'Total reps: ' + YC.sum(work) + ' (no external load volume)');
+    const lt = recordsFor(id); if(lt.maxW && e.load !== 'assist') L.push('Lifetime max weight: ' + setTxt(lt.maxW.s, e) + (lt.maxW.est ? ' (old log, reps estimated)' : '') + (lt.e1 ? ' | estimated 1RM ' + wTxt(lt.e1.val) + ' (Epley)' : ''));
+    const pr = prsIn(s.id).filter(p => p.ex === rid(id)); if(pr.length) L.push('Records: ' + [...new Set(pr.map(p => p.label + (p.moreSets ? ' (from more sets)' : '')))].join(', '));
+    if(rx && s.prog === prog() && isPPL()){ const later = slotHistory(id, s.dayId, rx.reps).pop(); if(later && later.sid === s.id){ const day0 = dayPlan(prog(), s.dayIdx, true), now = day0.ex.find(x => x.id === rid(id) && x.reps === rx.reps); if(now){ const r = recommend(id, now, s.dayId, em); L.push('Next time: ' + r.label + '. ' + r.text); } } }
+    const g = setGaps(s, id); if(g.length) L.push('Time between logged sets: ' + g.map(x => fmtClock(x*1000)).join(', ')); 
+    pain.filter(p => p.ex && rid(p.ex) === rid(id)).forEach(p => L.push('PAIN REPORTED: ' + xPain(p))); L.push('');
   });
-
-  sessions.sort((a,b) => a.date === b.date
-    ? (a.sess.startedAt || 0) - (b.sess.startedAt || 0)
-    : (a.date < b.date ? -1 : 1));
-
-  const cycles = [];
-  let cur = null, prevIdx = -1;
-  sessions.forEach(s => {
-    if(!cur || s.dayIdx <= prevIdx){
-      cur = { n: cycles.length + 1, sessions: [] };
-      cycles.push(cur);
-    }
-    cur.sessions.push(s);
-    prevIdx = s.dayIdx;
-  });
-
-  // Starts first, in their own pass: the end of one cycle is derived from
-  // the start of the next, which does not exist yet during a single pass.
-  cycles.forEach(c => { c.start = c.sessions[0].date; });
-
-  cycles.forEach((c, i) => {
-    const lastLogged = c.sessions[c.sessions.length - 1].date;
-    const next = cycles[i+1];
-    if(next){
-      const end = addDays(next.start, -1);
-      c.end = end < lastLogged ? lastLogged : end;
-    } else {
-      // Current cycle: runs to today, or to its natural 8th day if that has
-      // already passed and nothing newer has been logged.
-      const natural = addDays(c.start, CYCLE_LEN - 1);
-      const t = today();
-      c.end = t < natural ? t : (natural > lastLogged ? natural : lastLogged);
-      c.current = true;
-    }
-    c.id = 'C' + String(c.n).padStart(2,'0') + '-' + c.start;
-  });
-
-  return cycles.reverse();   // newest first
+  pain.filter(p => !p.ex).forEach(p => L.push('PAIN REPORTED: ' + xPain(p))); if(c.feeling === 'pain' && !pain.length) L.push('PAIN REPORTED: no detail given'); if(!pain.length && c.feeling !== 'pain') L.push('Pain: ' + (c.feeling ? 'none reported' : 'not asked, check-in left blank'));
+  const sk = Object.keys(s.rx || {}).filter(id => !(s.logged[id] || []).length).concat((s.skipped || []).filter(id => !(s.logged[id]||[]).length)); if(s.done && sk.length) L.push('Skipped: ' + [...new Set(sk)].map(exName).join(', '));
+  if(L[L.length-1] !== '') L.push(''); return L;
 }
+function xPain(p){ return [p.area, p.sev && 'severity ' + p.sev + '/10', p.when && p.when + ' training', p.act && ({stopped:'stopped the exercise',modified:'modified it',continued:'carried on'})[p.act], p.note].filter(Boolean).join(' | ') || 'no detail given'; }
 
-/* ---------- formatting helpers ---------- */
-
-function xDate(iso){
-  return new Date(iso + 'T00:00:00').toLocaleDateString('en-US',
-    { weekday:'short', month:'short', day:'numeric', year:'numeric' });
+function xSummary(ss, from, to, c){
+  const L = ['--- ' + (c ? 'ROTATION' : 'PERIOD') + ' SUMMARY ---'], inW = d => d && (!from || d >= from) && (!to || d <= to), mu = doneMuscles(ss), done = ss.reduce((a,s) => a + Object.values(s.logged).reduce((b,l) => b + l.filter(YC.isWorking).length, 0), 0), plan = ss.reduce((a,s) => a + Object.values(Object.assign({}, s.rxOff, s.rx)).reduce((b,r) => b + r.sets, 0), 0);
+  L.push('Sessions: ' + ss.filter(s => s.done).length + (c ? ' of 6 lifting days' + (c.complete ? ' (full rotation)' : '') : '')); L.push('Working sets: ' + done + ' done, ' + plan + ' planned in those sessions');
+  const names = Object.keys(MUSCLES).filter(m => mu[m]).sort((a,b) => frac(mu[b]) - frac(mu[a]));
+  if(names.length){ L.push('', 'Sets by muscle: direct + indirect = combined (indirect counted at ' + cfg('indirect') + ')'); names.forEach(m => L.push('  ' + MUSCLES[m] + ': ' + mu[m].d + ' + ' + mu[m].i + ' = ' + YC.r1(frac(mu[m])) + (c && c.complete ? ' | weekly equivalent ' + YC.r1(YC.weekly(frac(mu[m]))) : ''))); if(mu._uchest) L.push('  Of the direct chest sets, ' + mu._uchest.d + ' were upper-chest focused (already included)');
+    if(c && c.complete) L.push('Weekly equivalent = rotation x 7 / 8.' + (c.days > 8 ? ' This rotation actually took ' + c.days + ' days, so the real weekly rate was lower.' : '')); else if(c) L.push('Rotation not complete, so no weekly equivalent is shown.');
+    const end = to && to < today() ? to : today(), wk = doneMuscles(sessList().filter(s => s.date && s.date > addDays(end,-7) && s.date <= end)), wn = Object.keys(MUSCLES).filter(m => wk[m]); L.push('Actual 7 days to ' + shortDate(end) + ' (combined): ' + (wn.length ? wn.map(m => MUSCLES[m] + ' ' + YC.r1(frac(wk[m]))).join(', ') : 'no sessions')); }
+  const dir = { up:[], level:[], down:[] }; ss.filter(s => !s.deload).forEach(s => Object.keys(s.logged).forEach(id => { const rx = (s.rx||{})[id]; if(!rx || !s.logged[id].length) return; const h = slotHistory(id, s.dayId, rx.reps, s.id), p = h[h.length-1]; if(!p) return; const v = YC.compare(s.logged[id], p.sets, rx, ex(id)).v; if(v !== null) dir[v > 0 ? 'up' : v < 0 ? 'down' : 'level'].push(exName(id) + ' (' + sessTitle(s) + ')'); }));
+  if(dir.up.length + dir.level.length + dir.down.length){ L.push('', 'Strength progression against the same slot last time: ' + dir.up.length + ' up, ' + dir.level.length + ' level, ' + dir.down.length + ' down'); if(dir.up.length) L.push('  Up: ' + dir.up.join(', ')); if(dir.down.length) L.push('  Down: ' + dir.down.join(', ')); }
+  const itf = rdlInterference(); if(itf.n >= 3) L.push('Romanian deadlift after back extensions: ' + itf.withB.up + ' up, ' + itf.withB.level + ' level, ' + itf.withB.down + ' down');
+  const r = rirSpread(ss); if(r.total) L.push('', 'RIR recorded on ' + (r.total - r.none) + ' of ' + r.total + ' working sets' + (r.total > r.none ? ': ' + [0,1,2,3,4].filter(k => r[k]).map(k => r[k] + ' at ' + (k===4?'4+':k)).join(', ') : ''));
+  const pr = ss.flatMap(s => prsIn(s.id).filter(p => p.type === 'weight' || p.type === 'reps').map(p => exName(p.ex) + ': ' + p.label.toLowerCase() + ', ' + (p.hit.s ? setTxt(p.hit.s, ex(p.ex)) : '') + (p.old && p.old.s ? ' (was ' + setTxt(p.old.s, ex(p.ex)) + ')' : ''))); if(pr.length){ L.push('', 'Personal records:'); pr.forEach(x => L.push('  ' + x)); }
+  const g = Object.values(S.goals).filter(g => !g.archived); if(g.length && cfg('xpGoals')){ L.push('', 'Boss fights:'); g.forEach(x => { const st = goalStatus(x); L.push('  ' + x.title + ' | target ' + goalTarget(x) + ' | ' + (st.done ? 'ACHIEVED ' + shortDate(st.done.date) : 'closest so far ' + (st.best || 'nothing logged'))); }); }
+  const sub = ss.flatMap(s => Object.keys(s.subs || {}).filter(k => (s.logged[k]||[]).length).map(k => sessTitle(s) + ': ' + exName(k) + ' for ' + exName(s.subs[k]))), sk = ss.filter(s => s.done).flatMap(s => [...new Set(Object.keys(s.rx||{}).filter(k => !(s.logged[k]||[]).length).concat(s.skipped||[]))].map(k => sessTitle(s) + ': ' + exName(k))); if(sub.length) L.push('', 'Substituted: ' + sub.join('; ')); if(sk.length) L.push('Skipped: ' + sk.join('; '));
+  const fl = ss.filter(s => contextFlags(s).length).map(s => sessTitle(s) + ' (' + shortDate(s.date) + ') ' + contextFlags(s).join(' and ')), pn = Object.values(S.pain).filter(p => inW(p.date)); if(fl.length) L.push('', 'Context: ' + fl.join('; ')); if(pn.length){ L.push('Pain reports:'); pn.forEach(p => L.push('  ' + shortDate(p.date) + ' ' + (p.ex ? exName(p.ex) : 'no exercise given') + ': ' + xPain(p))); const rp = [...new Set(pn.filter(p => p.ex && painStatus(p.ex).repeated).map(p => exName(p.ex)))]; if(rp.length) L.push('  Repeated on: ' + rp.join(', ') + '. Weight increases are paused there.'); }
+  if(fatigueCheck().flag) L.push('Fatigue flag: ' + fatigueCheck().lifts.map(x => exName(x.id)).join(', ') + ' each down two comparable sessions running');
+  if(cfg('xpCardio')){ const k = Object.values(S.circ).filter(x => inW(x.date)), cdd = cardioList().filter(x => inW(x.date)), rest = Object.keys(S.daily).filter(d => inW(d) && S.daily[d].rest); L.push(''); if(k.length) L.push('Recovery and core routines: ' + k.map(x => x.title + ' ' + shortDate(x.date)).join('; ')); if(rest.length) L.push('Full rest days: ' + rest.sort().map(shortDate).join(', '));
+  L.push('Cardio: ' + (cdd.length ? mins(cdd) + ' min over ' + cdd.length + ' session' + (cdd.length===1?'':'s') : 'none logged')); cdd.forEach(x => L.push('  ' + shortDate(x.date) + ' ' + (x.type||'Cardio') + ' ' + x.mins + ' min' + (x.speed ? ' | ' + YC.r1(mi2(x.speed)) + ' ' + spdUnit() : '') + (x.incline !== null && x.incline !== undefined && x.incline !== '' ? ' | ' + x.incline + '% incline' : '') + (x.dist ? ' | ' + Math.round(mi2(x.dist)*100)/100 + ' ' + distUnit() + (x.calc ? ' (calculated from speed)' : '') : '') + (x.hr ? ' | avg HR ' + x.hr : '') + (x.rpe ? ' | effort ' + x.rpe + '/10' : ''))); }
+  const bw = bwList().filter(x => inW(x.date)); if(bw.length && cfg('xpBW')){ const a = bwAvg(bw[bw.length-1].date); L.push('', 'Bodyweight: ' + bw.map(x => shortDate(x.date) + ' ' + YC.showSetW(x, unit())).join(', ') + ' ' + unit()); L.push('  7-day average at the end: ' + wTxt(a.avg) + ' from ' + a.n + ' reading' + (a.n===1?'':'s')); }
+  const f = from || (ss[0] && ss[0].date) || today(), t2 = to && to < today() ? to : today(), nd = dayDiff(f, t2) + 1, ma = macroAvg(nd, t2), tg = targetOn(t2);
+  if(cfg('xpFood')){ L.push('', 'Nutrition: ' + (ma.days ? 'average ' + (ma.kcal.avg === null ? 'calories not recorded' : fmt(ma.kcal.avg) + ' kcal from ' + ma.kcal.n + ' of ' + nd + ' days') + ', ' + (ma.protein.avg === null ? 'protein not recorded' : fmt(ma.protein.avg) + 'g protein from ' + ma.protein.n + ' of ' + nd + ' days') : 'nothing logged')); if(tg.kcal || tg.protein) L.push('  Target: ' + [tg.kcal && fmt(tg.kcal) + ' kcal', tg.protein && tg.protein + 'g protein'].filter(Boolean).join(', ')); }
+  if(c && cfg('xpPoints')){ const p = cyclePoints(c); L.push('', 'Motivation score: ' + fmt(p.total) + ' pts (scoring v' + [...new Set(p.lines.map(x => x.v))].join(' and v') + '). A game score, not a training metric.'); }
+  return L;
 }
-function xShort(iso){
-  return new Date(iso + 'T00:00:00').toLocaleDateString('en-US', { month:'short', day:'numeric' });
+function exportText(){
+  let ss, from = null, to = null, c = null, title;
+  if(EX.scope === 'one'){ const s = S.sessions[EX.sid]; ss = s ? [s] : []; title = 'Single session'; }
+  else if(EX.scope === 'rot'){ c = rotations()[EX.i]; if(!c) return ''; ss = c.sessions; from = c.start; to = c.end; title = 'Cycle: ' + c.id; }
+  else if(EX.scope === 'range'){ from = EX.from || '0'; to = EX.to || today(); ss = sessList().filter(s => s.date && s.date >= from && s.date <= to); title = 'Date range'; }
+  else { ss = sessList(); title = 'Full training history'; const d = ss.map(s => s.date).filter(Boolean).sort(); from = d[0] || null; to = today(); }
+  const L = ['YVY-WORKOUT v2', '', title, 'Program: ' + ([...new Set(ss.map(s => (PROGRAMS[s.prog] ? PROGRAMS[s.prog].short.replace(' v1','') : s.prog) + ' ' + s.pv))].join(', ') || 'none'), 'Application version: ' + APP_VERSION.replace(/\.0$/,''), 'Phase: ' + (targetOn(to || today()).phase || cfg('phase')), 'Weight units: ' + unit()];
+  if(from) L.push('Dates: ' + longDate(from) + ' to ' + longDate(to)); if(c) L.push('Cycle status: ' + (c.current ? 'In progress' : c.complete ? 'Complete' : 'Ended with ' + c.done.length + ' of 6 lifting days'));
+  L.push('Notes: volume is combined external load x reps. Final-set RIR describes the last working set only. A missing line was not recorded.', ''); ss.forEach(s => L.push(...xSession(s))); if(EX.scope !== 'one') L.push(...xSummary(ss, from, to, c)); L.push('', '--- END OF EXPORT ---'); return L.join('\n');
 }
-function xClock(ts){
-  return new Date(ts).toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' });
-}
-function xMins(ms){ return Math.round(ms / 60000) + ' min'; }
-
-/* A set exactly as it was entered. No unit conversion, so nothing is
-   implied that the person did not actually type. */
-function xSet(s){
-  if(s.w == null || isNaN(s.w)) return (s.r || 0) + ' reps';
-  const w = Math.round(Number(s.w) * 100) / 100;
-  // An explicit zero means no added load, which reads as bodyweight rather
-  // than as "0 kg", a number a coach would have to stop and interpret.
-  if(w === 0) return 'bodyweight' + (s.r ? ' x ' + s.r + ' reps' : '');
-  const u = s.u === 'kg' ? 'kg' : 'lb';
-  return w + ' ' + u + (s.r ? ' x ' + s.r + ' reps' : '');
-}
-
-const CI_TEXT = {
-  difficulty: { easy:'Easy', moderate:'Moderate', hard:'Hard', max:'Maximum' },
-  performance:{ stronger:'Stronger than expected', expected:'As expected', weaker:'Weaker than expected' },
-  feeling:    { good:'Good', exhausted:'Exhausted', pain:'Unusual pain or discomfort' }
-};
-
-function xCheckin(ci){
-  if(!ci) return null;
-  const bits = [];
-  if(ci.energy) bits.push('energy ' + ci.energy + '/5');
-  if(ci.difficulty) bits.push('difficulty ' + (CI_TEXT.difficulty[ci.difficulty] || ci.difficulty));
-  if(ci.performance) bits.push('performance ' + (CI_TEXT.performance[ci.performance] || ci.performance));
-  if(ci.hungover) bits.push('HUNGOVER');
-  if(ci.feeling) bits.push('felt ' + (CI_TEXT.feeling[ci.feeling] || ci.feeling));
-  return bits.length ? bits.join(' | ') : null;
-}
-
-/* ---------- the export itself ---------- */
-
-let EXPORT_SCORES = null;
-
-function formatCycle(c){
-  EXPORT_SCORES = (typeof computeScores === 'function') ? computeScores() : null;
-  const L = [];
-  const push = (...xs) => xs.forEach(x => L.push(x));   // must accept a spread
-
-  // Which units actually appear, so a reader is never left guessing.
-  const units = new Set();
-  c.sessions.forEach(s => Object.values(s.sess.logged || {})
-    .forEach(sets => sets.forEach(st => { if(st.w != null && !isNaN(st.w)) units.add(st.u === 'kg' ? 'kg' : 'lb'); })));
-
-  push('YVY-WORKOUT v1');
-  push('Cycle ' + c.n + '  (id ' + c.id + ')' + (c.current ? '  [in progress]' : ''));
-  push('Dates: ' + xDate(c.start) + '  to  ' + xDate(c.end));
-  push('Program: PPL 8-day rotation. Days 1-3 strength, 5-7 hypertrophy, 4 and 8 recovery.');
-  push('Lifting days logged: ' + c.sessions.length + ' of 6');
-  if(units.size) push('Weight units: ' + [...units].join(' and '));
-  push('RIR = reps left in reserve on the final hard working set. Warm-ups excluded.');
-  push('Volume is weight x reps, summed, in the unit shown above.');
-  if(typeof scoreCycle === 'function' && EXPORT_SCORES){
-    const sc = scoreCycle(c, EXPORT_SCORES);
-    push('Rotation: ' + sc.rot.done + ' of 6 lifting days completed' + (sc.rot.complete ? ' (full rotation)' : ''));
-    const mus = Object.keys(sc.muscles).sort((a,b) => sc.muscles[b] - sc.muscles[a]);
-    if(mus.length) push('Hard sets this cycle (RIR-weighted): ' +
-      mus.map(g => g + ' ' + (Math.round(sc.muscles[g]*10)/10)).join(', '));
-    push('Cycle score: ' + sc.total + ' pts. In-app motivation score, not a training metric.');
-  }
-  push('Blank fields were not recorded. Nothing below is estimated.');
-  push('');
-
-  // Everything that happened in the window, in order.
-  const events = [];
-  c.sessions.forEach(s => events.push({ date:s.date, t:s.sess.startedAt || 0, kind:'lift', s }));
-
-  Object.keys(S.circuits || {}).forEach(d => {
-    if(d < c.start || d > c.end) return;
-    (S.circuits[d] || []).forEach(x => events.push({ date:d, t:x.at || 0, kind:'circuit', x }));
-  });
-  (S.cardio || []).forEach(x => {
-    if(x.date < c.start || x.date > c.end) return;
-    events.push({ date:x.date, t:x.at || 0, kind:'cardio', x });
-  });
-
-  events.sort((a,b) => a.date === b.date ? a.t - b.t : (a.date < b.date ? -1 : 1));
-
-  events.forEach(ev => {
-    if(ev.kind === 'lift') push(...formatLift(ev.s));
-    else if(ev.kind === 'circuit'){
-      push('--- Recovery · ' + xDate(ev.date) + ' ---');
-      push('  ' + ev.x.title + (ev.x.secs ? '  (' + Math.round(ev.x.secs/60) + ' min)' : ''));
-      push('');
-    } else {
-      push('--- Cardio · ' + xDate(ev.date) + ' ---');
-      // Cardio is stored in mph and miles; show it in whichever unit the app
-      // is set to, the same as the lifting volume.
-      const metric = unit() === 'kg';
-      const KM = 1.609344;
-      const bits = ['  ' + (ev.x.type || 'Cardio') + '  ' + ev.x.mins + ' min'];
-      if(ev.x.speed) bits.push((Math.round((metric ? ev.x.speed * KM : ev.x.speed) * 10) / 10) + (metric ? ' km/h' : ' mph'));
-      if(ev.x.incline != null && ev.x.incline !== '') bits.push(ev.x.incline + '% incline');
-      if(ev.x.dist) bits.push((Math.round((metric ? ev.x.dist * KM : ev.x.dist) * 100) / 100) + (metric ? ' km' : ' mi'));
-      push(bits.join('  |  '));
-      if(ev.x.notes) push('  Note: ' + ev.x.notes);
-      push('');
-    }
-  });
-
-  // Bodyweight in the window, factual and useful for reading progression.
-  const bw = (S.bw || []).filter(e => e.date >= c.start && e.date <= c.end);
-  if(bw.length){
-    push('--- Bodyweight ---');
-    const bu = unit();
-    bw.forEach(e => push('  ' + xShort(e.date) + '  ' +
-      (bu === 'kg' ? Math.round(e.lb / 2.2046226218 * 10) / 10 : e.lb) + ' ' + bu));
-    push('');
-  }
-
-  // Days the person flagged a reason a session might read worse than it was.
-  const flagged = c.sessions.filter(s => s.sess.checkin &&
-    (s.sess.checkin.hungover || s.sess.checkin.feeling === 'pain'));
-  if(flagged.length){
-    push('--- Context ---');
-    flagged.forEach(s => {
-      const day = PPL.days[s.dayIdx] || { n:'?', name:'Session' };
-      const why = [];
-      if(s.sess.checkin.hungover) why.push('hungover');
-      if(s.sess.checkin.feeling === 'pain') why.push('unusual pain or discomfort');
-      push('  Day ' + day.n + ' ' + day.name + ' (' + xShort(s.date) + '): reported ' + why.join(' and '));
-    });
-    push('');
-  }
-
-  push('--- End of cycle ' + c.n + ' ---');
-  return L.join('\n');
-}
-
-function formatLift(entry){
-  const { dayIdx, date, sess } = entry;
-  const day = PPL.days[dayIdx] || { n: dayIdx+1, name:'Session', emphasis:'', exercises:[] };
-  const out = [];
-
-  let head = '--- Day ' + day.n + ' · ' + day.name + ' · ' + xDate(date);
-  if(sess.startedAt && sess.finishedAt) head += ' · ' + xMins(sess.finishedAt - sess.startedAt);
-  head += ' ---';
-  out.push(head);
-
-  if(day.emphasis) out.push('Emphasis: ' + day.emphasis);
-  if(sess.startedAt) out.push('Started ' + xClock(sess.startedAt) + (sess.finishedAt ? ', finished ' + xClock(sess.finishedAt) : ''));
-  if(!sess.done) out.push('Status: not marked complete');
-
-  const ci = xCheckin(sess.checkin);
-  if(ci) out.push('Check-in: ' + ci);
-  if(sess.pump) out.push('Pump: ' + sess.pump + '/10');
-  out.push('');
-
-  const logged = sess.logged || {};
-  const programmed = day.exercises || [];
-  const seen = {};
-  let totalWorkLb = 0, totalSets = 0;
-
-  programmed.forEach(ex => {
-    const sets = logged[ex.name];
-    if(!sets || !sets.length) return;
-    seen[ex.name] = true;
-    out.push(...formatExercise(ex.name, ex, sets, sess));
-    sets.forEach(st => {
-      totalSets++;
-      if(st.w != null && !isNaN(st.w) && st.r) {
-        const lb = (st.u === 'kg') ? Number(st.w) * 2.2046226218 : Number(st.w);
-        totalWorkLb += lb * Number(st.r);
-      }
-    });
-  });
-
-  // Anything logged that is not in the day's programme (a substitution).
-  Object.keys(logged).forEach(name => {
-    if(seen[name]) return;
-    out.push(...formatExercise(name, null, logged[name], sess));
-    logged[name].forEach(st => {
-      totalSets++;
-      if(st.w != null && !isNaN(st.w) && st.r){
-        const lb = (st.u === 'kg') ? Number(st.w) * 2.2046226218 : Number(st.w);
-        totalWorkLb += lb * Number(st.r);
-      }
-    });
-  });
-
-  // Programmed but never logged. Only meaningful once the session is done,
-  // otherwise it is simply unfinished rather than skipped.
-  if(sess.done){
-    const skipped = programmed.filter(ex => !logged[ex.name] || !logged[ex.name].length).map(ex => ex.name);
-    if(skipped.length) out.push('Skipped: ' + skipped.join(', '));
-  }
-
-  // Report volume in whichever unit the app is set to, and say which it is.
-  // It was previously computed in pounds and always labelled lb, which read as
-  // wrong for anyone logging in kilograms.
-  const u = unit();
-  const vol = u === 'kg' ? totalWorkLb / 2.2046226218 : totalWorkLb;
-  out.push('Session totals: ' + totalSets + ' working sets, ' +
-    Math.round(vol).toLocaleString('en-US') + ' total volume (weight x reps, ' + u + ')');
-
-  const sc = EXPORT_SCORES && EXPORT_SCORES[entry.key];
-  if(sc) out.push('Session score: ' + sc.total + ' pts');
-  out.push('');
-  return out;
-}
-
-function formatExercise(name, ex, sets, sess){
-  const out = [];
-  let head = name;
-  if(ex){
-    const meta = [];
-    if(ex.group) meta.push(ex.group);
-    if(ex.sets) meta.push(ex.sets + ' planned');
-    if(ex.targetReps) meta.push('target ' + ex.targetReps);
-    if(meta.length) head += '  (' + meta.join(', ') + ')';
-  } else {
-    head += '  (not in the day\'s programme)';
-  }
-  const rir = sess.rir ? sess.rir[name] : undefined;
-  if(rir !== undefined && rir !== null) head += '  RIR ' + (rir === 4 ? '4+' : rir);
-  out.push(head);
-  sets.forEach((st, i) => out.push('   ' + (i+1) + '. ' + xSet(st)));
-  return out;
-}
-
-/* ---------- screen ---------- */
-
-let exportCycles = null;
-let exportPick = 0;
-let exportText = '';
-
-function openExport(){
-  exportCycles = buildCycles();
-  exportPick = 0;
-  exportText = exportCycles.length ? formatCycle(exportCycles[0]) : '';
-  go('exportWorkouts');
-}
-
-function pickCycle(i){
-  exportPick = i;
-  exportText = formatCycle(exportCycles[i]);
-  render();
-  window.scrollTo(0,0);
-}
-
 function renderExport(){
-  if(!exportCycles) exportCycles = buildCycles();
-
-  if(!exportCycles.length){
-    document.getElementById('app').innerHTML = `
-      <div class="shead"><button class="back" onclick="backHome()">← Back</button>
-        <div class="shead-meta">Workout Export</div></div>
-      <div class="stitle">Export</div>
-      <div class="hist-empty">No PPL sessions logged yet.<br>
-        Finish a workout on the 8-day rotation and it will show up here as a cycle.</div>
-      <div style="height:40px"></div>`;
-    return;
-  }
-
-  const tabs = exportCycles.map((c,i) => `
-    <button class="cyc-tab ${i===exportPick?'sel':''}" onclick="pickCycle(${i})">
-      <span class="cyc-n">Cycle ${c.n}${c.current?' ·':''}</span>
-      <span class="cyc-d">${xShort(c.start)} – ${xShort(c.end)}</span>
-      <span class="cyc-c">${c.sessions.length}/6 days</span>
-    </button>`).join('');
-
-  const c = exportCycles[exportPick];
-
-  document.getElementById('app').innerHTML = `
-    <div class="shead"><button class="back" onclick="backHome()">← Back</button>
-      <div class="shead-meta">Workout Export</div></div>
-    <div class="stitle">Export for your coach</div>
-    <div class="travel-intro">Plain text, one 8-day cycle at a time. Copy it and paste it wherever you want it reviewed.</div>
-
-    <div class="sect-label">Pick a cycle</div>
-    <div class="cyc-row">${tabs}</div>
-
-    <div class="sect-label">Cycle ${c.n}${c.current?' (in progress)':''}</div>
-    <div class="sum-stats" style="margin-bottom:12px">
-      <div class="sum-stat"><div class="sum-num">${c.sessions.length}</div><div class="sum-lbl">Lifting days</div></div>
-      <div class="sum-stat"><div class="sum-num">${cycleSets(c)}</div><div class="sum-lbl">Working sets</div></div>
-      <div class="sum-stat"><div class="sum-num">${cycleCheckins(c)}</div><div class="sum-lbl">Check-ins</div></div>
-    </div>
-
-    <button class="btn-primary" onclick="copyExport()">Copy export</button>
-    <button class="sub-btn" onclick="downloadExport()">Download as .txt</button>
-
-    <div class="sect-label">Preview</div>
-    <div class="set-card" style="padding:12px">
-      <pre class="export-pre" id="exportPre">${esc(exportText)}</pre>
-    </div>
-    <div class="set-note" style="padding:0 2px">If the copy button is blocked, long-press the text above and copy it by hand.</div>
-    <div style="height:40px"></div>`;
-}
-
-function cycleSets(c){
-  let n = 0;
-  c.sessions.forEach(s => Object.values(s.sess.logged || {}).forEach(sets => n += sets.length));
-  return n;
-}
-function cycleCheckins(c){
-  return c.sessions.filter(s => s.sess.checkin && Object.keys(s.sess.checkin).length).length;
-}
-
-function copyExport(){
-  const done = () => toast('Copied', 'paste it wherever you need it', 'green');
-  const fail = () => toast('Could not copy', 'long-press the preview text instead', 'peak');
-
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(exportText).then(done, () => legacyCopy(done, fail));
-  } else {
-    legacyCopy(done, fail);
-  }
-}
-
-/* execCommand is deprecated but still the only thing that works in a few
-   standalone-mode browsers where the async clipboard API is refused. */
-function legacyCopy(done, fail){
-  try{
-    const ta = document.createElement('textarea');
-    ta.value = exportText;
-    ta.setAttribute('readonly','');
-    ta.style.position = 'fixed';
-    ta.style.top = '-1000px';
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, exportText.length);
-    const ok = document.execCommand('copy');
-    ta.remove();
-    ok ? done() : fail();
-  }catch(e){ fail(); }
-}
-
-function downloadExport(){
-  try{
-    const c = exportCycles[exportPick];
-    const blob = new Blob([exportText], { type:'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'YVY-workout-cycle-' + c.n + '-' + c.start + '.txt';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast('Downloaded', '', 'green');
-  }catch(e){ toast('Could not download', 'use Copy instead', 'peak'); }
+  const rs = rotations(), any = sessList().length; if(EX.scope === 'rot' && !rs.length && any) EX.scope = 'all';
+  if(!any){ paint(`${head('Coach Export')}<div class="stitle">Export</div><div class="hist-empty">Nothing to export yet.<br>Finish a workout first.</div>`); return; }
+  const txt = exportText(); EX.txt = txt;
+  paint(`${head('Coach Export')}<div class="stitle">Export for your coach</div>
+    <div class="tabs">${[['rot','Rotation'],['range','Dates'],['one','One session'],['all','Everything']].map(t => `<button class="${EX.scope===t[0]?'on':''}" onclick="EX.scope='${t[0]}';if('${t[0]}'==='one'&&!EX.sid)EX.sid=(sessList().slice(-1)[0]||{}).id;render()">${t[1]}</button>`).join('')}</div>
+    ${EX.scope === 'rot' ? `<div class="cyc-row">${rs.map((c,i) => `<button class="cyc-tab ${i===EX.i?'sel':''}" onclick="EX.i=${i};render()"><span class="cyc-n">${c.id}${c.current?' · now':''}</span><span class="cyc-d">${shortDate(c.start)} to ${shortDate(c.end)}</span><span class="cyc-c">${c.done.length}/6 lifts</span></button>`).join('')}</div>` : ''}
+    ${EX.scope === 'range' ? `<div class="field-row"><label class="field"><span>From</span><input class="modal-inp sm" type="date" value="${EX.from}" onchange="EX.from=this.value;render()"></label><label class="field"><span>To</span><input class="modal-inp sm" type="date" value="${EX.to}" onchange="EX.to=this.value;render()"></label></div>` : ''}
+    ${EX.scope === 'one' ? `<select class="sel" onchange="EX.sid=this.value;render()">${sessList().slice().reverse().map(s => `<option value="${s.id}" ${s.id===EX.sid?'selected':''}>${s.date ? shortDate(s.date) : 'no date'} · ${esc(sessTitle(s))}</option>`).join('')}</select>` : ''}
+    <button class="btn-primary" onclick="copyText(EX.txt)">Copy export</button><button class="sub-btn" onclick="saveFile('YVY-workout-${today()}.txt',EX.txt)&&toast('Downloaded','','green')">Download as .txt</button>${sect('Preview')}<div class="set-card" style="padding:12px"><pre class="export-pre">${esc(txt)}</pre></div><div style="height:40px"></div>`);
 }

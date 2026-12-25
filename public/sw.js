@@ -3,7 +3,7 @@
    /api/* is never cached, so your data is always live.
    BUMP CACHE ON EVERY DEPLOY or installed phones keep the old version. */
 
-const CACHE = 'yvy-v3.5.0';
+const CACHE = 'yvy-v4.0.1';
 const SHELL = [
   './',
   'index.html',
@@ -13,11 +13,20 @@ const SHELL = [
   'ppl-data.js',
   'circuits-data.js',
   'exercise-meta.js',
-  'app-circuits.js',
-  'app-extras.js',
-  'app-export.js',
-  'app-points.js',
+  'ex-db.js',
+  'programs.js',
+  'calc.js',
+  'legacy-v3.js',
+  'store.js',
+  'engine.js',
   'app.js',
+  'app-session.js',
+  'app-lifts.js',
+  'app-program.js',
+  'app-extras.js',
+  'app-points.js',
+  'app-export.js',
+  'app-circuits.js',
   'icon.svg',
   'icon-180.png',
   'manifest.json',

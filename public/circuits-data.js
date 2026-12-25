@@ -74,7 +74,7 @@ window.CIRCUITS = {
   endurance: {
     id: 'endurance',
     title: 'Day 8: Positional Endurance',
-    blurb: 'Hip control, pelvic stability and holding positions without fatiguing. Two rounds plus breathing, about 15 minutes.',
+    blurb: 'Also known as the Sexterior Chain. Hip control, pelvic stability and holding positions without fatiguing. Two rounds plus breathing, about 15 minutes.',
     rounds: 2,
     rest: 15,
     movements: [

@@ -20,7 +20,7 @@ let wakeLock = null;
 
 function renderCircuitList(){
   const order = ['core','mobility','endurance'];
-  const doneToday = (S.circuits[today()] || []).map(x => x.id);
+  const todays = Object.values(S.circ).filter(x => x.date === today()), doneToday = todays.map(x => x.cid);
   const cards = order.filter(id => CIRCUITS[id]).map(id => {
     const c = CIRCUITS[id];
     const mins = circuitMinutes(c);
@@ -32,11 +32,11 @@ function renderCircuitList(){
     </button>`;
   }).join('');
 
-  const log = (S.circuits[today()] || []).map(x =>
+  const log = todays.map(x =>
     `<div class="hist-ex"><span class="hist-ex-name">${esc(x.title)}</span><span class="hist-ex-sets">${fmtTimeOfDay(x.at)}</span></div>`).join('');
 
   document.getElementById('app').innerHTML = `
-    <div class="shead"><button class="back" onclick="backHome()">← Back</button>
+    <div class="shead"><button class="back" onclick="goBack()">← Back</button>
       <div class="shead-meta">Guided Routines</div></div>
     <div class="stitle">Core &amp; Recovery</div>
     <div class="travel-intro">Pick one and put the phone down. It counts every movement, buzzes, and walks you through the whole thing.</div>
@@ -267,16 +267,17 @@ function finishCircuit(){
   const c = run.c;
   const elapsed = Date.now() - run.startedAt;
   const t = today();
-  S.circuits[t] = S.circuits[t] || [];
-  S.circuits[t].push({ id:c.id, title:c.title, at:Date.now(), secs:Math.round(elapsed/1000) });
-  const dy = dayObj();
-  dy.core = true;
-  touchStreak();
+  const kid = 'k-' + Date.now();
+  S.circ[kid] = { id:kid, cid:c.id, title:c.title, at:Date.now(), secs:Math.round(elapsed/1000), date:t };
+  S.ledger['circ:' + kid] = { d:t, l:c.title, p:pts('circuit'), v:2, k:'circuit' };
+  dayObj().core = true;
+  // finishing today's recovery routine moves you on to the next training day
+  const cp = curPlan(); if(cp.circuit === c.id) advanceDay();
   save();
   buzz([300,120,300]);
   window.__lastCircuit = { title:c.title, elapsed, moves:run.totalGo };
   run = null;
-  go('circuitDone');
+  go('circuitDone', {}, true);
 }
 
 function renderCircuitDone(){

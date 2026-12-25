@@ -31,6 +31,7 @@ export default async () => {
   const out = {
     ok: true,
     service: "youvsyou",
+    version: "4.0.1",
     time: new Date().toISOString(),
     node: typeof process !== "undefined" && process.version ? process.version : "unknown",
     passcodeSet: !!process.env.YVY_PASSCODE,
@@ -43,7 +44,7 @@ export default async () => {
   // opening the store and reading from it are reported separately.
   let store = null;
   try {
-    store = getStore("youvsyou");
+    store = getStore({ name: "youvsyou", consistency: "strong" });
   } catch (err) {
     out.blobsOk = false;
     out.blobsError = "could not open the blob store: " + String((err && err.message) || err).slice(0, 240);
@@ -51,10 +52,16 @@ export default async () => {
 
   if (store) {
     try {
-      const existing = await store.get("state", { type: "json" });
+      let existing;
+      try { existing = await store.get("state", { type: "json" }); out.strongReads = true; }
+      catch (err) {
+        if (!/consisten/i.test(String(err && (err.name + " " + err.message)))) throw err;
+        existing = await store.get("state", { type: "json", consistency: "eventual" }); out.strongReads = false;
+      }
       out.blobsOk = true;
       out.hasSavedState = !!existing;
       if (existing && existing.savedAt) out.savedAt = existing.savedAt;
+      if (existing) out.dataVersion = existing.v || 0;
     } catch (err) {
       out.blobsOk = false;
       out.blobsError = "could not read from the blob store: " + String((err && err.message) || err).slice(0, 240);

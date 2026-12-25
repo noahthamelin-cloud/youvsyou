@@ -1,3 +1,5 @@
+> **v4 note:** this manual describes v3.5. For what changed in v4.0 read `RELEASE-NOTES-v4.md`. The deploy and passcode steps here still apply.
+
 # You vs You (v3) · Instructions Manual
 
 Written for someone with zero context. If you are picking this up cold, months

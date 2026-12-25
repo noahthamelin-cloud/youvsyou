@@ -1,14 +1,9 @@
 {
   "name": "youvsyou",
-  "version": "3.0.0",
+  "version": "4.0.1",
   "private": true,
-  "description": "You vs You - personal workout tracker with cloud-saved progress",
+  "description": "You vs You - personal training performance system",
   "type": "module",
-  "engines": {
-    "node": ">=22"
-  },
-  "dependencies": {
-    "@netlify/blobs": "^11.1.9",
-    "jsdom": "^31.0.1"
-  }
+  "engines": { "node": ">=22" },
+  "dependencies": { "@netlify/blobs": "^11.1.9" }
 }

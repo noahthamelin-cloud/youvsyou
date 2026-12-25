@@ -1,0 +1,1 @@
+{ "name":"yvy-tests", "private":true, "description":"npm i && npm test. Not part of the deployed site.", "scripts":{ "test":"node calc.test.cjs && node app.test.cjs && node server.test.mjs" }, "dependencies":{ "jsdom":"^26.0.0" } }

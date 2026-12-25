@@ -1,494 +1,99 @@
 /* ============================================================
-   You vs You - v3
-   Personal workout tracker.
-
-   v3 adds: multiple programs (7-Month Foundation + PPL 8-Day),
-   kg/lb units with live conversion, guided timed circuits,
-   cardio logging, macro logging, and a sync diagnostics screen.
-
-   Core engine lives here. Timed circuits are in app-circuits.js,
-   cardio/macros/history/graphs are in app-extras.js.
+   You vs You v4.0 - The Complete Athlete Update
+   This file: helpers, sync screens, router, home, settings.
+     calc.js     all arithmetic          engine.js   training logic
+     store.js    data, upgrade, merge    app-*.js    screens
    See MANUAL.md for the plain-language guide.
    ============================================================ */
 
-const LOCAL_KEY = 'yvy_state_v2';   // kept: v3 migrates in place
-const PASS_KEY  = 'yvy_pass';
-const API       = '/api/state';
-const HEALTH    = '/api/health';
-
-const D    = window.WORKOUT_DATA;
-const META = window.EX_META || {};
-const REP_ONLY_DEFAULTS = window.REP_ONLY_DEFAULTS || [];
-const PPL  = window.PPL_PROGRAM;
-const CIRCUITS = window.CIRCUITS || {};
-
-const LB_PER_KG = 2.2046226218;
-
-/* ============ PROGRAM REGISTRY ============ */
-
-const PROGRAMS = {
-  foundation: {
-    id:'foundation', kind:'blocks',
-    title:'7-Month Foundation', short:'Foundation',
-    blurb:'The original four-day block program. Foundation, hypertrophy, strength.'
-  },
-  ppl: {
-    id:'ppl', kind:'cycle',
-    title: PPL.title, short: PPL.short, blurb: PPL.blurb
-  }
-};
-
-/* ============ STATE ============ */
-
-function blankState(){
-  return {
-    v: 4,
-    program: 'ppl',
-    units: 'lb',
-    pos: { foundation:{ m:0, w:3, d:0 }, ppl:{ d:0 } },
-    sessions: {},
-    daily: {},
-    bw: [{ date:'2026-06-20', lb:210 }],
-    cardio: [],
-    macros: {},
-    circuits: {},
-    streak: 0,
-    lastStreakDate: null,
-    travelDone: {},
-    repOnly: {},
-    updatedAt: 0
-  };
-}
-
-/* Brings any older saved state up to the v3 shape without losing anything. */
-function migrate(s){
-  if(!s || typeof s !== 'object') return blankState();
-  const base = blankState();
-  if(!s.v || s.v < 3){
-    const legacyPos = s.pos && typeof s.pos.m === 'number' ? s.pos : { m:0, w:3, d:0 };
-    s.pos = { foundation: legacyPos, ppl:{ d:0 } };
-    s.program = 'ppl';          // PPL Day 1 is the new starting point
-    s.units = s.units || 'lb';
-    s.cardio = s.cardio || [];
-    s.macros = s.macros || {};
-    s.circuits = s.circuits || {};
-    s.v = 3;
-  }
-  if(s.v < 4){
-    // The Legs B machine was logged as Hack Squat and is now named Leverage
-    // Squat. History is keyed by exercise name, so the old entries are renamed
-    // rather than left orphaned, which would reset that lift's work-to-beat.
-    Object.keys(s.sessions || {}).forEach(k => {
-      const sess = s.sessions[k];
-      if(!sess) return;
-      if(sess.logged && sess.logged['Hack Squat'] && !sess.logged['Leverage Squat']){
-        sess.logged['Leverage Squat'] = sess.logged['Hack Squat'];
-        delete sess.logged['Hack Squat'];
-      }
-      if(sess.rir && sess.rir['Hack Squat'] !== undefined && sess.rir['Leverage Squat'] === undefined){
-        sess.rir['Leverage Squat'] = sess.rir['Hack Squat'];
-        delete sess.rir['Hack Squat'];
-      }
-    });
-    if(s.repOnly && Object.prototype.hasOwnProperty.call(s.repOnly, 'Hack Squat')){
-      s.repOnly['Leverage Squat'] = s.repOnly['Hack Squat'];
-      delete s.repOnly['Hack Squat'];
-    }
-    s.v = 4;
-  }
-
-  const out = Object.assign(base, s);
-  // guard against a half-written pos from any older build
-  if(!out.pos || !out.pos.foundation) out.pos = base.pos;
-  if(!out.pos.ppl) out.pos.ppl = { d:0 };
-  return out;
-}
-
-function loadLocal(){
-  try{
-    const raw = localStorage.getItem(LOCAL_KEY);
-    if(raw) return migrate(JSON.parse(raw));
-  }catch(e){}
-  return blankState();
-}
-
-let S = loadLocal();
-let pass = '';
-try { pass = localStorage.getItem(PASS_KEY) || ''; } catch(e){}
-
-/* ============ SYNC ============ */
-
-let syncStatus = 'idle';
-let saveTimer = null;
-let lastSavedAt = null;
-let lastSyncError = null;   // kept for the diagnostics screen
-let offlineMode = false;
-
-function setSync(s){
-  syncStatus = s;
-  const el = document.getElementById('cloudBadge');
-  if(el) el.outerHTML = cloudBadge();
-}
-
-function cloudBadge(){
-  const map = {
-    idle:    ['○','Synced','var(--muted)'],
-    saved:   ['●','Saved','var(--win)'],
-    saving:  ['◐','Saving','var(--warn)'],
-    loading: ['◐','Loading','var(--warn)'],
-    offline: ['⚠','Not synced','var(--warn)'],
-    locked:  ['🔒','Local only','var(--dim)']
-  };
-  const [icon,label,color] = map[syncStatus] || map.idle;
-  return `<button id="cloudBadge" class="cloud" style="color:${color}" onclick="openSyncMenu()">
-    <span class="cloud-dot">${icon}</span><span class="cloud-txt">${label}</span></button>`;
-}
-
-function localSave(){
-  try{ localStorage.setItem(LOCAL_KEY, JSON.stringify(S)); }catch(e){}
-}
-
-function save(){
-  S.updatedAt = Date.now();
-  localSave();
-  if(!pass || offlineMode){ setSync('locked'); return; }
-  setSync('saving');
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(pushRemote, 1200);
-}
-
-/* Records exactly what went wrong so the diagnostics screen can show it. */
-function noteError(where, status, detail){
-  lastSyncError = { where, status, detail: String(detail || '').slice(0, 600), at: Date.now() };
-}
-
-async function pushRemote(){
-  if(!pass || offlineMode) return;
-  try{
-    const res = await fetch(API, {
-      method:'PUT',
-      headers:{ 'content-type':'application/json', 'x-yvy-pass':pass },
-      body: JSON.stringify(S)
-    });
-    if(res.status === 401){
-      noteError('save', 401, 'Passcode rejected by the server.');
-      setSync('offline'); toast('Wrong passcode','tap the badge to fix','peak'); return;
-    }
-    if(!res.ok){
-      const body = await res.text().catch(()=> '');
-      noteError('save', res.status, body);
-      throw new Error('status '+res.status);
-    }
-    const j = await res.json();
-    lastSavedAt = j.savedAt;
-    lastSyncError = null;
-    setSync('saved');
-  }catch(e){
-    if(!lastSyncError) noteError('save', 0, e && e.message);
-    setSync('offline');
-  }
-}
-
-async function pullRemote(){
-  if(!pass || offlineMode) return { ok:false, reason:'no-pass' };
-  setSync('loading');
-  try{
-    const res = await fetch(API, { headers:{ 'x-yvy-pass':pass } });
-    if(res.status === 401){ noteError('load', 401, 'Passcode rejected by the server.'); return { ok:false, reason:'unauthorized' }; }
-    if(!res.ok){
-      const body = await res.text().catch(()=> '');
-      noteError('load', res.status, body);
-      throw new Error('status '+res.status);
-    }
-    const j = await res.json();
-    lastSyncError = null;
-    setSync('saved');
-    return { ok:true, state: j.state };
-  }catch(e){
-    if(!lastSyncError) noteError('load', 0, e && e.message);
-    setSync('offline');
-    return { ok:false, reason:'network' };
-  }
-}
-
-async function bootSync(){
-  const r = await pullRemote();
-  if(!r.ok){
-    if(r.reason === 'unauthorized'){
-      pass = '';
-      try{ localStorage.removeItem(PASS_KEY); }catch(e){}
-      view = 'gate';
-    }
-    render();
-    return;
-  }
-  const remote = r.state;
-  if(remote && (remote.updatedAt || 0) >= (S.updatedAt || 0)){
-    S = migrate(remote);
-    localSave();
-  } else {
-    await pushRemote();
-  }
-  render();
-}
+const D = window.WORKOUT_DATA, CIRCUITS = window.CIRCUITS || {};
 
 /* ============ HELPERS ============ */
 
-function today(){
-  const n = new Date();
-  return n.getFullYear() + '-' + String(n.getMonth()+1).padStart(2,'0') + '-' + String(n.getDate()).padStart(2,'0');
-}
-function dayStr(back){
-  const x = new Date(Date.now() - back*86400000);
-  return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0');
-}
-function dayObj(){ const t = today(); S.daily[t] = S.daily[t] || {}; return S.daily[t]; }
-function fmt(n){ return Math.round(n).toLocaleString(); }
-function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function dayObj(d){ d = d || today(); S.daily[d] = S.daily[d] || {}; return S.daily[d]; }
+function fmt(n){ return n === null || n === undefined ? '—' : Math.round(n).toLocaleString('en-US'); }
+function esc(s){ return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtClock(ms){
-  const s = Math.max(0, Math.floor(ms/1000));
-  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
-  if(h) return h+':'+String(m).padStart(2,'0')+':'+String(sec).padStart(2,'0');
-  return m+':'+String(sec).padStart(2,'0');
+  const t = Math.max(0, Math.floor(ms/1000)), h = Math.floor(t/3600), m = Math.floor(t%3600/60), s = t%60;
+  return (h ? h + ':' + String(m).padStart(2,'0') : m) + ':' + String(s).padStart(2,'0');
 }
-function fmtTimeOfDay(ts){ return new Date(ts).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}); }
-function fmtMinutes(ms){
-  const min = Math.round(ms/60000);
-  if(min < 60) return min+' min';
-  return Math.floor(min/60)+'h '+(min%60)+'m';
-}
-function minRep(target){
-  if(!target) return null;
-  let t = (''+target).toLowerCase().trim();
-  if(t === 'amrap') return null;
-  t = t.split('/')[0].trim();
-  let mm = t.match(/^(\d+)\s*-\s*(\d+)$/); if(mm) return parseInt(mm[1]);
-  mm = t.match(/^(\d+)$/); if(mm) return parseInt(mm[1]);
-  return null;
-}
-
-/* ============ UNITS ============ */
-
-function unit(){ return S.units === 'kg' ? 'kg' : 'lb'; }
+function fmtTimeOfDay(ts){ return ts ? new Date(ts).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}) : '—'; }
+function fmtMinutes(ms){ const m = Math.max(0, Math.round(ms/60000)); return m < 60 ? m + 'm' : Math.floor(m/60) + 'h ' + (m%60) + 'm'; }
 function other(){ return unit() === 'kg' ? 'lb' : 'kg'; }
-function toLb(v, u){ return u === 'kg' ? v * LB_PER_KG : v; }
-function fromLb(lb, u){ return u === 'kg' ? lb / LB_PER_KG : lb; }
-function roundFor(v, u){ return u === 'kg' ? Math.round(v*10)/10 : Math.round(v*2)/2; }
+function volNum(kgReps){ return kgReps === null || kgReps === undefined ? null : YC.fromKg(kgReps, unit()); }
+function volTxt(kgReps){ return kgReps === null || kgReps === undefined ? '—' : fmt(volNum(kgReps)) + ' ' + unit() + '-reps'; }
+function newId(p){ return p + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,7); }
+function $(id){ return document.getElementById(id); }
+function val(id){ const e = $(id); return e ? e.value : ''; }
+function numVal(id){ return YC.num(val(id)); }
+function paint(html){ $('app').innerHTML = html; }
+function head(meta, back){ return `<div class="shead"><button class="back" onclick="${back || 'goBack()'}">← Back</button><div class="shead-meta">${esc(meta)}</div></div>`; }
+function sect(t){ return `<div class="sect-label">${t}</div>`; }
 
-/* Canonical weight of a stored set, always in pounds. */
-function setLb(s){
-  if(!s || s.w == null || isNaN(s.w)) return 0;
-  return toLb(Number(s.w), s.u === 'kg' ? 'kg' : 'lb');
+/* one modal at a time */
+function modal(html){
+  closeModal();
+  const m = document.createElement('div'); m.className = 'modal-bg'; m.id = 'modal';
+  m.innerHTML = `<div class="modal">${html}</div>`;
+  m.addEventListener('click', e => { if(e.target === m) closeModal(); });
+  document.body.appendChild(m);
 }
-/* A pound figure shown in the user's chosen unit. */
-function dispW(lb){ return roundFor(fromLb(lb, unit()), unit()); }
-/* "60 kg · 132 lb" - the conversion line he asked for. */
-function bothUnits(lb){
-  const a = roundFor(fromLb(lb, unit()), unit());
-  const b = roundFor(fromLb(lb, other()), other());
-  return a + ' ' + unit() + ' <span class="conv">· ' + b + ' ' + other() + '</span>';
+function closeModal(){ const m = $('modal'); if(m) m.remove(); }
+function closeBtn(t){ return `<button class="modal-btn cancel wide" onclick="closeModal()">${t || 'Close'}</button>`; }
+
+let toastTimer = null;
+function toast(main, sub, kind){
+  const t = $('toast'); if(!t) return;
+  t.className = 'toast show ' + (kind || '');
+  t.innerHTML = esc(main) + (sub ? '<small>' + esc(sub) + '</small>' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2400);
 }
-
-function toggleUnits(){
-  S.units = unit() === 'kg' ? 'lb' : 'kg';
-  save();
-  render();
-  toast('Now showing ' + unit().toUpperCase(), 'all weights converted', 'green');
+function buzz(p){ if(!cfg('vibrate')) return; try{ if(navigator.vibrate) navigator.vibrate(p || 200); }catch(e){} }
+let audio = null;
+function wakeAudio(){ try{ if(!audio && (window.AudioContext || window.webkitAudioContext)) audio = new (window.AudioContext || window.webkitAudioContext)(); if(audio && audio.state === 'suspended') audio.resume(); }catch(e){} }
+function beep(){
+  if(!cfg('sound')) return;
+  try{ wakeAudio(); [0,.22,.44].forEach(t => { const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = 880; g.gain.setValueAtTime(.25, audio.currentTime+t); g.gain.exponentialRampToValueAtTime(.001, audio.currentTime+t+.18); o.connect(g); g.connect(audio.destination); o.start(audio.currentTime+t); o.stop(audio.currentTime+t+.2); }); }catch(e){}
 }
-
-/* ============ THE WORK ENGINE ============ */
-
-function isRepOnly(name){
-  if(Object.prototype.hasOwnProperty.call(S.repOnly, name)) return !!S.repOnly[name];
-  return REP_ONLY_DEFAULTS.indexOf(name) !== -1;
+function copyText(txt, msg){
+  const ok = () => toast(msg || 'Copied','paste it wherever you need it','green'), no = () => toast('Could not copy','long-press the text instead','peak');
+  const old = () => { try{ const ta = document.createElement('textarea'); ta.value = txt; ta.setAttribute('readonly',''); ta.style.cssText = 'position:fixed;top:-1000px'; document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, txt.length); const r = document.execCommand('copy'); ta.remove(); r ? ok() : no(); }catch(e){ no(); } };
+  if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(ok, old); else old();
 }
-function toggleRepOnly(name){
-  S.repOnly[name] = !isRepOnly(name);
-  save();
-  renderSession();
-}
-
-/* Work for one set. Weighted: pounds x reps. Rep-only: reps. */
-/* A set counts as recorded when it has reps, or weight, or both. An explicit
-   zero is a real entry: a bodyweight split squat is 0 kg x 10, not nothing.
-   With no added weight the reps themselves are the score, so progress during a
-   bodyweight phase still registers and still has to be beaten. */
-function hasWeight(s){ return s && s.w != null && !isNaN(s.w) && Number(s.w) > 0; }
-function isLogged(name, s){
-  if(!s) return false;
-  const reps = (s.r == null || isNaN(s.r)) ? 0 : Number(s.r);
-  return reps > 0 || hasWeight(s);
-}
-
-function setWork(name, s){
-  const reps = (!s || s.r == null || isNaN(s.r) || s.r <= 0) ? 0 : Number(s.r);
-  if(isRepOnly(name)) return reps;
-  const lb = setLb(s);
-  if(lb <= 0) return reps;          // bodyweight: score the reps
-  return lb * (reps || 1);
-}
-function setStr(name, s){
-  if(!s) return '';
-  if(isRepOnly(name)) return (s.r || 0) + ' reps';
-  if(!hasWeight(s)) return 'bodyweight' + (s.r ? ' x ' + s.r : '');
-  const u = s.u === 'kg' ? 'kg' : 'lb';
-  const shown = roundFor(fromLb(setLb(s), unit()), unit());
-  return shown + ' ' + unit() + (s.r ? ' x ' + s.r : '');
-}
-
-function loggedHistory(name, excludeKey){
-  const out = [];
-  Object.keys(S.sessions).forEach(k => {
-    if(k === excludeKey) return;
-    const sess = S.sessions[k];
-    const sets = sess.logged && sess.logged[name];
-    if(!sets || !sets.length) return;
-    let best = 0, bestSet = null;
-    sets.forEach(s => { const wk = setWork(name, s); if(wk > best){ best = wk; bestSet = s; } });
-    if(best > 0) out.push({ t: sess.finishedAt || sess.startedAt || 0, work: best, set: bestSet, key: k });
-  });
-  out.sort((a,b) => a.t - b.t);
-  return out;
-}
-
-/* Reads real session history first, falls back to the old spreadsheet seed.
-   History is global by exercise name, so a lift shared between the Foundation
-   program and PPL keeps one continuous record. */
-function targetFor(name, excludeKey){
-  const hist = loggedHistory(name, excludeKey);
-  const repMode = isRepOnly(name);
-  const seed = repMode ? null : (D.byExercise[name] || null);
-
-  let work = 0, str = '', inferred = false, peak = 0, peakStr = '', source = 'none';
-
-  if(hist.length){
-    const last = hist[hist.length - 1];
-    work = last.work;
-    str = setStr(name, last.set);
-    source = 'app';
-    hist.forEach(h => { if(h.work > peak){ peak = h.work; peakStr = setStr(name, h.set); } });
-  } else if(seed && seed.bestWork > 0){
-    work = seed.bestWork;
-    str = seedStr(seed.bestStr, seed.bestWork);
-    inferred = !!seed.anyInferred;
-    source = 'seed';
-    peak = seed.peakWork;
-    peakStr = seedStr(seed.peakStr, seed.peakWork);
-  }
-  if(seed && seed.peakWork > peak){ peak = seed.peakWork; peakStr = seedStr(seed.peakStr, seed.peakWork); }
-
-  return { work, str, inferred, peak, peakStr, source, sessions: hist.length, repMode };
-}
-
-/* Old spreadsheet strings are pounds. Re-render them in the chosen unit. */
-function seedStr(str, work){
-  if(!str) return '';
-  const m = (''+str).match(/^([\d.]+)\s*x\s*([\d.]+)$/i);
-  if(!m) return str;
-  const lb = parseFloat(m[1]);
-  return roundFor(fromLb(lb, unit()), unit()) + ' ' + unit() + ' x ' + m[2];
-}
-
-/* ============ PROGRAM ACCESS ============ */
-
-function prog(){ return PROGRAMS[S.program] ? S.program : 'ppl'; }
-
-/* One shape for today's work, whichever program is active. */
-function curDay(){
-  if(prog() === 'ppl'){
-    const i = Math.min(Math.max(S.pos.ppl.d|0, 0), PPL.days.length-1);
-    const d = PPL.days[i];
-    return {
-      progId:'ppl', idx:i,
-      title: d.name,
-      label: 'Day ' + d.n + ' · ' + d.focus,
-      sub: PPL.short + ' · Day ' + d.n + ' of 8',
-      emphasis: d.emphasis,
-      priority: d.priority,
-      circuit: d.circuit || null,
-      cardio: d.cardio || null,
-      exercises: d.exercises || []
-    };
-  }
-  const m = D.program[S.pos.foundation.m];
-  const w = m.weeks[S.pos.foundation.w];
-  const d = w.days[S.pos.foundation.d];
-  return {
-    progId:'foundation', idx:S.pos.foundation.d,
-    title: 'Day ' + d.day,
-    label: m.phase + ' · Week ' + w.week + ' · Day ' + d.day,
-    sub: 'Month ' + m.index + ' of 7 · Week ' + w.week,
-    emphasis: 'program',
-    priority: '',
-    circuit: null, cardio: null,
-    exercises: d.exercises.map(e => Object.assign({ sets:3 }, e))
-  };
-}
-
-function sessionKey(){
-  if(prog() === 'ppl') return 'ppl:' + (S.pos.ppl.d|0) + ':' + today();
-  const p = S.pos.foundation;
-  return p.m + '-' + p.w + '-' + p.d;
-}
-
-function advanceDay(){
-  if(prog() === 'ppl'){
-    S.pos.ppl.d = ((S.pos.ppl.d|0) + 1) % PPL.days.length;
-    save();
-    return;
-  }
-  const p = S.pos.foundation;
-  const m = D.program[p.m];
-  const w = m.weeks[p.w];
-  if(p.d < w.days.length-1){ p.d++; }
-  else if(p.w < m.weeks.length-1){ p.w++; p.d = 0; }
-  else if(p.m < D.program.length-1){ p.m++; p.w = 0; p.d = 0; }
-  save();
-}
-
-function switchProgram(id){
-  if(!PROGRAMS[id]) return;
-  S.program = id;
-  save();
-  closeProgramMenu();
-  render();
-  toast(PROGRAMS[id].short + ' active', PROGRAMS[id].blurb, 'green');
+function saveFile(name, text, type){
+  try{ const url = URL.createObjectURL(text instanceof Blob ? text : new Blob([text], { type:type || 'text/plain' })), a = document.createElement('a');
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000); return true; }
+  catch(e){ toast('Could not download','','peak'); return false; }
 }
 
 /* ============ ROUTER ============ */
 
-let view = 'home';
-let summaryData = null;
-
+let view = 'home', VP = {}, trail = [];
+function go(v, p, replace){ if(!replace && v !== view) trail.push([view, VP]); view = v; VP = p || {}; render(); window.scrollTo(0,0); }
+function goBack(){ const t = trail.pop(); if(!t || ['summary','circuit','circuitDone','gate'].indexOf(t[0]) !== -1) return backHome(); view = t[0]; VP = t[1]; render(); window.scrollTo(0,0); }
+function backHome(){ stopSessionClock(); trail = []; view = 'home'; VP = {}; render(); window.scrollTo(0,0); }
+const VIEWS = {
+  gate:() => renderGate(), diag:() => renderDiagnostics(), settings:() => renderSettings(), backups:() => renderBackups(), trash:() => renderTrash(),
+  session:() => renderSession(), summary:() => renderSummary(), history:() => renderHistory(), workout:() => renderWorkout(), calendar:() => renderCalendar(),
+  lifts:() => renderLifts(), lift:() => renderLift(), goals:() => renderGoals(), volume:() => renderVolume(), points:() => renderPoints(), program:() => renderProgram(),
+  macros:() => renderMacros(), macroImport:() => renderMacroImport(), cardio:() => renderCardio(), body:() => renderBody(), compare:() => renderCompare(),
+  circuitList:() => renderCircuitList(), circuit:() => renderCircuit(), circuitDone:() => renderCircuitDone(), exportWorkouts:() => renderExport(), board:() => renderBoard()
+};
 function render(){
-  if(view === 'gate') return renderGate();
-  stopSessionClock();
-  if(view === 'home') renderHome();
-  else if(view === 'session') renderSession();
-  else if(view === 'summary') renderSummary();
-  else if(view === 'circuit') renderCircuit();
-  else if(view === 'circuitList') renderCircuitList();
-  else if(view === 'circuitDone') renderCircuitDone();
-  else if(view === 'cardio') renderCardio();
-  else if(view === 'macros') renderMacros();
-  else if(view === 'macroImport') renderMacroImport();
-  else if(view === 'exportWorkouts') renderExport();
-  else if(view === 'points'){ if(typeof renderPoints === 'function') renderPoints(); else backHome(); }
-  else if(view === 'history') renderHistory();
-  else if(view === 'bwgraph') renderBWGraph();
-  else if(view === 'calendar') renderCalendar();
-  else if(view === 'settings') renderSettings();
-  else if(view === 'diag') renderDiagnostics();
+  if(view !== 'session') stopSessionClock();
+  const f = VIEWS[view];
+  if(!f){ renderHome(); return; }
+  try{ f(); }catch(e){
+    // One broken screen must never strand you mid-workout.
+    console.error(e);
+    paint(`${head('Something broke','backHome()')}<div class="hist-empty">This screen could not open.<br>Your data is safe on this phone.<br><br><small>${esc(e && e.message)}</small></div>`);
+  }
 }
 
-function go(v){ view = v; render(); window.scrollTo(0,0); }
-function backHome(){ stopSessionClock(); view = 'home'; render(); window.scrollTo(0,0); }
-
-/* ============ PASSCODE GATE ============ */
+/* ============ PASSCODE ============ */
 
 function renderGate(){
-  document.getElementById('app').innerHTML = `
-    <div class="gate">
+  paint(`<div class="gate">
       <div class="gate-mark">YOU<span>vs</span>YOU</div>
       <div class="gate-title">Unlock your log</div>
       <div class="gate-sub">Enter the passcode you set in Netlify. It links this device to your saved progress, so your numbers follow you to any phone.</div>
@@ -496,73 +101,104 @@ function renderGate(){
       <button class="btn-primary" onclick="submitPass()">Unlock</button>
       <button class="mini-link" onclick="skipPass()">Skip for now and use this device only</button>
       <button class="mini-link" onclick="go('diag')">Sync not working? Run diagnostics →</button>
-    </div>`;
-  setTimeout(() => { const i = document.getElementById('passInput'); if(i) i.focus(); }, 60);
+    </div>`);
+  setTimeout(() => { const i = $('passInput'); if(i) i.focus(); }, 60);
 }
-
 async function submitPass(){
-  const v = (document.getElementById('passInput').value || '').trim();
-  if(!v) return;
-  pass = v;
-  offlineMode = false;
-  const r = await pullRemote();
-  if(!r.ok){
-    if(r.reason === 'unauthorized'){ pass = ''; toast('Passcode rejected','try again','peak'); return; }
-    toast('Cannot reach the server','saved locally for now','peak');
-  }
+  const v = val('passInput').trim(); if(!v) return;
+  pass = v; offlineMode = false;
+  const r = await syncNow();
+  if(!r.ok && r.reason === 'unauthorized'){ pass = ''; toast('Passcode rejected','try again','peak'); return; }
+  if(!r.ok) toast('Cannot reach the server','saved on this phone for now','peak');
   try{ localStorage.setItem(PASS_KEY, pass); }catch(e){}
-  if(r.ok){
-    const remote = r.state;
-    if(remote && (remote.updatedAt || 0) >= (S.updatedAt || 0)){ S = migrate(remote); localSave(); }
-    else { await pushRemote(); }
-  }
-  view = 'home';
-  render();
+  backHome();
 }
+function skipPass(){ offlineMode = true; setSync('locked'); backHome(); toast('Local only mode','progress stays on this device','peak'); }
 
-function skipPass(){
-  offlineMode = true;
-  setSync('locked');
-  view = 'home';
-  render();
-  toast('Local only mode','progress stays on this device','peak');
+/* ============ SYNC + DATA MENU ============ */
+
+function cloudBadge(){
+  const map = { idle:['○','Ready','var(--muted)'], saved:['●','Synced','var(--win)'], saving:['◐','Saving','var(--warn)'], loading:['◐','Loading','var(--warn)'],
+    offline:['⚠', sync.dirty ? 'On phone' : 'Offline','var(--warn)'], locked:['🔒','Local only','var(--dim)'] };
+  const [icon,label,color] = map[syncStatus] || map.idle;
+  return `<button id="cloudBadge" class="cloud" style="color:${color}" onclick="openSyncMenu()"><span class="cloud-dot">${icon}</span><span class="cloud-txt">${label}</span></button>`;
 }
-
-/* ============ SYNC MENU ============ */
-
 function openSyncMenu(){
-  const m = document.createElement('div');
-  m.className = 'modal-bg'; m.id = 'syncModal';
-  const stamp = lastSavedAt ? new Date(lastSavedAt).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : 'not yet this session';
-  const warn = lastSyncError
-    ? `<div class="diag-warn">Last error: ${esc(lastSyncError.where)} returned ${esc(String(lastSyncError.status||'no response'))}</div>` : '';
-  m.innerHTML = `<div class="modal">
-    <div class="modal-title">Your data</div>
-    <div class="modal-sub">Last server save: ${stamp}<br>${offlineMode || !pass ? 'This device is saving locally only.' : 'Syncing to the server on every change.'}</div>
-    ${warn}
-    <button class="modal-btn save" style="width:100%;margin-bottom:9px" onclick="forcePush()">Push this device to the server</button>
-    <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="forcePull()">Pull the server copy down</button>
-    <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="closeSync();go('diag')">Run sync diagnostics</button>
-    <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="exportData()">Download a backup file</button>
-    <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="triggerImport()">Restore from a backup file</button>
-    <button class="modal-btn cancel" style="width:100%;margin-bottom:14px" onclick="changePass()">Change passcode</button>
-    <button class="modal-btn cancel" style="width:100%" onclick="closeSync()">Close</button>
-  </div>`;
-  document.body.appendChild(m);
-  m.addEventListener('click', e => { if(e.target === m) closeSync(); });
+  const stamp = lastSavedAt ? new Date(lastSavedAt).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : 'not yet since opening';
+  const state = offlineMode || !pass ? 'This device is saving locally only.' : sync.dirty ? 'You have changes waiting to upload. They are safe on this phone and will send by themselves.' : 'Everything on this phone is on the server.';
+  const b = (t,f) => `<button class="modal-btn cancel wide" onclick="${f}">${t}</button>`;
+  modal(`<div class="modal-title">Your data</div>
+    <div class="modal-sub">${state}<br>Last upload: ${stamp}</div>
+    ${lastSyncError ? `<div class="diag-warn">Last error: ${esc(lastSyncError.where)} returned ${esc(lastSyncError.status || 'no response')}</div>` : ''}
+    <button class="modal-btn save wide" onclick="manualSync()">Sync now</button>
+    ${b('Download full backup (JSON)','exportData()')}${b('Download workouts (CSV)','exportCSV()')}${b('Restore from a file','triggerImport()')}
+    ${b('Server backups',"closeModal();go('backups')")}${b('Recently replaced or deleted',"closeModal();go('trash')")}
+    ${b('Sync diagnostics',"closeModal();go('diag')")}${b('Change passcode','changePass()')}${closeBtn()}`);
 }
-function closeSync(){ const m = document.getElementById('syncModal'); if(m) m.remove(); }
-async function forcePush(){ closeSync(); offlineMode = false; await pushRemote(); toast('Pushed to server','this device is the source','green'); }
-async function forcePull(){
-  closeSync(); offlineMode = false;
-  const r = await pullRemote();
-  if(r.ok && r.state){ S = migrate(r.state); localSave(); render(); toast('Pulled from server','server copy loaded','green'); }
-  else toast('Nothing to pull','server has no copy yet','peak');
+async function manualSync(){
+  closeModal(); if(!pass){ go('gate'); return; } offlineMode = false;
+  const r = await syncNow(); if(view === 'home') render();
+  r.ok ? toast('Synced','both sides match','green') : toast('Not synced yet','safe on this phone, will keep trying','peak');
 }
-function changePass(){ closeSync(); try{ localStorage.removeItem(PASS_KEY); }catch(e){} pass=''; view='gate'; render(); }
+function changePass(){ closeModal(); try{ localStorage.removeItem(PASS_KEY); }catch(e){} pass = ''; view = 'gate'; render(); }
 
-/* ============ DIAGNOSTICS ============
-   Turns "it isn't syncing" into a line you can read off the screen. */
+function exportData(){ closeModal(); if(saveFile('YouVsYou-backup-' + today() + '.json', JSON.stringify({ app:'YouVsYou', version:5, exported_at:new Date().toISOString(), state:S }, null, 2), 'application/json')) toast('Backup downloaded','keep it somewhere safe','green'); }
+function exportCSV(){ closeModal(); if(saveFile('YouVsYou-workouts-' + today() + '.csv', workoutCSV(), 'text/csv')) toast('CSV downloaded','one row per set','green'); }
+function workoutCSV(){
+  const q = v => { v = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g,'""') + '"' : v; };
+  const rows = [['date','program','version','day','session_id','exercise_id','exercise','set','set_id','type','weight','unit','weight_means','weight_kg','reps','reps_other_side','rir','technique','volume_kg_reps','points_scoring_version']];
+  sessList().forEach(s => orderOf(s).forEach(id => (s.logged[id] || []).forEach((x,i) => { const e = ex(id), v = YC.isWorking(x) ? YC.setVol(x,e) : null, kg = YC.setKg(x);
+    rows.push([s.date, s.prog, s.pv, sessTitle(s), s.id, rid(id), e.name, i+1, x.id, YC.typeOf(x), x.w, x.w === undefined ? '' : x.u, LOADS[e.load], kg === null ? '' : Math.round(kg*1e4)/1e4, x.r, x.r2, x.rir, x.tech, v === null ? '' : Math.round(v*100)/100, s.sv || 1]); })));
+  return rows.map(r => r.map(q).join(',')).join('\n');
+}
+function triggerImport(){
+  closeModal(); let el = $('importFile');
+  if(!el){ el = document.createElement('input'); el.type = 'file'; el.id = 'importFile'; el.accept = 'application/json,.json'; el.className = 'hidden'; el.onchange = handleImport; document.body.appendChild(el); }
+  el.value = ''; el.click();
+}
+let pendingImport = null;
+function handleImport(evt){
+  const f = evt.target.files && evt.target.files[0]; if(!f) return;
+  const r = new FileReader();
+  r.onload = () => { try{ const p = JSON.parse(r.result), st = p.state || p; if(!st || typeof st !== 'object' || !st.sessions) throw 0; askRestore(migrate(st), f.name); }catch(e){ toast('That file will not load','not a valid backup','peak'); } };
+  r.readAsText(f);
+}
+function askRestore(st, name){
+  pendingImport = st;
+  modal(`<div class="modal-title">Restore this backup?</div>
+    <div class="modal-sub">${esc(name)}<br>${Object.keys(st.sessions).length} sessions, ${Object.keys(st.bw).length} weigh-ins. You have ${Object.keys(S.sessions).length} sessions now.</div>
+    <button class="modal-btn save wide" onclick="doRestore(true)">Add what is missing</button>
+    <button class="modal-btn cancel wide" onclick="doRestore(false)">Replace everything</button>
+    <div class="set-note">Adding keeps all your current data. Replacing downloads a backup of it first.</div>${closeBtn('Cancel')}`);
+}
+function doRestore(add){
+  const inc = pendingImport; if(!inc) return closeModal();
+  if(add) COLL.forEach(c => { if(c === 'set' || c === 'pos') return; Object.keys(inc[c]).forEach(k => { if(S[c][k] === undefined) S[c][k] = inc[c][k]; }); });
+  else { exportData(); COLL.forEach(c => { S[c] = inc[c]; }); }
+  pendingImport = null; closeModal(); save(); backHome(); toast('Backup restored','your numbers are back','green');
+}
+let backupList = null;
+function renderBackups(){
+  paint(`${head('Server Backups')}<div class="stitle">Server backups</div>
+    <div class="travel-intro">The server keeps one copy a day, plus the untouched copy from before the v4 upgrade.</div>
+    <div id="bkList" class="hist-card plain"><div class="set-note" style="padding:12px 0">Loading…</div></div>`);
+  fetch(API + '?backups=1', { headers:{ 'x-yvy-pass':pass }, cache:'no-store' }).then(r => r.json()).then(j => {
+    const el = $('bkList'); if(!el) return; if(!j.backups) throw 0;
+    el.innerHTML = j.backups.length ? j.backups.map(k => `<button class="row-btn" onclick="pickBackup('${esc(k)}')"><span>${esc(k.indexOf('pre-v4') === 0 ? 'Before the v4 upgrade' : k.replace('backup-','').replace('-first',' (start of day)'))}</span><span class="row-go">Open →</span></button>`).join('') : '<div class="set-note" style="padding:12px 0">No backups yet.</div>';
+  }).catch(() => { const el = $('bkList'); if(el) el.innerHTML = '<div class="set-note" style="padding:12px 0">Could not reach the server. Backups need a connection and your passcode.</div>'; });
+}
+function pickBackup(k){ fetch(API + '?backup=' + encodeURIComponent(k), { headers:{ 'x-yvy-pass':pass }, cache:'no-store' }).then(r => r.json()).then(j => { if(!j.state) throw 0; askRestore(migrate(j.state), k); }).catch(() => toast('Could not open that backup','','peak')); }
+
+/* Replaced or deleted workouts stay here so any edit can be undone. */
+function toTrash(rec, why){ const id = newId('t'); S.trash[id] = { id, why, at:Date.now(), rec:JSON.parse(JSON.stringify(rec)) }; const k = Object.keys(S.trash).sort((a,b) => S.trash[b].at - S.trash[a].at); k.slice(40).forEach(x => delete S.trash[x]); }
+function renderTrash(){
+  const l = Object.values(S.trash).sort((a,b) => b.at - a.at);
+  paint(`${head('Recover')}<div class="stitle">Replaced or deleted</div><div class="travel-intro">The last 40 workout copies that were edited, discarded or overtaken by another device.</div>
+    ${l.length ? `<div class="hist-card plain">${l.map(t => `<div class="macro-row"><div><div class="mr-day">${esc(sessTitle(t.rec))} · ${shortDate(t.rec.date)}</div><div class="mr-sub">${esc(t.why)} · ${Object.values(t.rec.logged || {}).reduce((a,x) => a + x.length, 0)} sets</div></div><button class="mini-btn" onclick="untrash('${t.id}')">Restore</button></div>`).join('')}</div>` : '<div class="hist-empty">Nothing here.</div>'}`);
+}
+function untrash(id){ const t = S.trash[id]; if(!t) return; const cur = S.sessions[t.rec.id]; if(cur) toTrash(cur, 'Replaced by a restored copy'); S.sessions[t.rec.id] = t.rec; delete S.trash[id]; if(t.rec.done) bankSession(t.rec); save(); render(); toast('Restored','','green'); }
+
+/* ============ DIAGNOSTICS ============ */
 
 let diagResult = null;
 
@@ -596,7 +232,10 @@ async function runDiagnostics(){
   const add = (k,v,ok)=>lines.push({k,v,ok});
   add('App origin', location.origin, null);
   add('Passcode on device', pass ? 'yes' : 'no', !!pass);
+  add('App version', APP_VERSION, null);
   add('Local sessions', String(Object.keys(S.sessions).length), null);
+  add('Unsent changes', sync.dirty ? 'yes' : 'no', !sync.dirty);
+  add('Saves on this phone', localOK ? 'working' : 'FAILING, storage is full', localOK);
 
   // 1. is the function deployed at all?
   let healthOk = false, fnDeployed = false;
@@ -648,7 +287,7 @@ async function runDiagnostics(){
   const bad = lines.filter(l => l.ok === false);
   let verdict;
   if(!bad.length){
-    verdict = 'Everything checks out. The server is reachable, the passcode is accepted, and your data is stored. If a second phone is out of date, open the data menu there and pull the server copy down.';
+    verdict = 'Everything checks out. The server is reachable, the passcode is accepted, and your data is stored. If a second phone is out of date, open the data menu there and tap Sync now.';
   } else if(!fnDeployed){
     verdict = 'The function is not responding as JSON, which means <b>/api/state was never deployed</b>. In Netlify check that the functions directory is <b>netlify/functions</b> and that it sits <b>outside</b> the publish directory. Then redeploy.';
   } else if(lines.some(l => l.k==='Passcode env var set' && l.ok===false)){
@@ -674,897 +313,189 @@ function copyDiag(){
 
 /* ============ HOME ============ */
 
+function openDrafts(){ return Object.values(S.sessions).filter(s => !s.done && hasSets(s)).sort((a,b) => sessTime(b) - sessTime(a)); }
+function draftFor(p){ return Object.values(S.sessions).filter(s => !s.done && s.prog === p.pid && s.dayId === p.dayId && (!p.fpos || s.fpos === p.fpos) && Date.now() - sessTime(s) < 18*3600000).sort((a,b) => sessTime(b) - sessTime(a))[0] || null; }
+function doneToday(p){ return Object.values(S.sessions).filter(s => s.done && s.date === today() && s.prog === p.pid && s.dayId === p.dayId)[0] || null; }
+
 function renderHome(){
-  const cd = curDay();
-  const P = PROGRAMS[prog()];
-  const dateStr  = new Date().toLocaleDateString('en-US',{weekday:'long'});
-  const dateMain = new Date().toLocaleDateString('en-US',{month:'long',day:'numeric'});
-  const dy = dayObj();
-  const key = sessionKey();
-  const sessDone = S.sessions[key] && S.sessions[key].done;
-
-  document.getElementById('app').innerHTML = `
+  const p = curPlan(), P = PROGRAMS[prog()], now = new Date();
+  paint(`
     <div class="topbar">
-      <div><div class="eyebrow">${dateStr}</div><div class="date-main">${dateMain}</div></div>
-      <div class="top-right">
-        ${cloudBadge()}
-        <button class="streak" onclick="go('calendar')"><span class="streak-flame">🔥</span><div>
-          <div class="streak-num">${liveStreak()}</div><div class="streak-label">Day streak</div></div></button>
-      </div>
+      <div><div class="eyebrow">${now.toLocaleDateString('en-US',{weekday:'long'})}</div><div class="date-main">${now.toLocaleDateString('en-US',{month:'long',day:'numeric'})}</div></div>
+      <div class="top-right">${cloudBadge()}
+        <button class="streak" onclick="go('calendar')"><span class="streak-flame">🔥</span><div><div class="streak-num">${liveStreak()}</div><div class="streak-label">Day streak</div></div></button></div>
     </div>
-
-    <button class="prog-strip" style="width:100%;text-align:left;border:1px solid var(--line)" onclick="openProgramMenu()">
-      <div class="prog-top"><div class="prog-title">${esc(P.title)}</div><div class="prog-pct">Switch</div></div>
-      ${progressBar()}
-      <div class="prog-sub">${esc(cd.sub)} · tap to change program or day</div>
+    <button class="prog-strip" style="width:100%;text-align:left" onclick="openProgramMenu()">
+      <div class="prog-top"><div class="prog-title">${esc(P.title)}${deloadOn() ? ' · <span style="color:var(--hold)">Deload</span>' : ''}</div><div class="prog-pct">Change</div></div>
+      ${progressBar()}<div class="prog-sub">${esc(p.sub)}</div>
     </button>
-
-    ${todayCard(cd, sessDone)}
-
-    ${typeof scoreCardHTML === 'function' ? scoreCardHTML() : ''}
-
-    <div class="sect-label">Quick Log</div>
-    <div class="tile-row">
-      <button class="tile core" onclick="go('circuitList')">
-        <div class="tile-ico">◴</div><div class="tile-name">Core</div>
-        <div class="tile-sub">${coreTileSub()}</div></button>
-      <button class="tile cardio" onclick="go('cardio')">
-        <div class="tile-ico">▲</div><div class="tile-name">Cardio</div>
-        <div class="tile-sub">${cardioTileSub()}</div></button>
-      <button class="tile macro" onclick="go('macros')">
-        <div class="tile-ico">◇</div><div class="tile-name">Macros</div>
-        <div class="tile-sub">${macroTileSub()}</div></button>
-      <button class="tile rest ${dy.rest?'on':''}" onclick="toggleRest()">
-        <div class="tile-ico">🌿</div><div class="tile-name">Rest</div>
-        <div class="tile-sub">${dy.rest?'Logged ✓':'Keeps streak'}</div></button>
-    </div>
-
-    <div class="sect-label">Daily Check-In</div>
-    <div class="checks">
-      <div class="check water ${dy.water?'on':''}" onclick="toggleWater()">
-        <div class="check-top"><div class="check-q">Drank enough water?</div><div class="check-icon">💧</div></div>
-        <div class="check-state">${dy.water?'Locked in ✓':'Tap to log'}</div>
-      </div>
-      <div class="check">
-        <div class="check-top"><div class="check-q">Ate on track?</div><div class="check-icon">🍽️</div></div>
-        <div class="track-opts">
-          <button class="track-opt ${dy.ate==='yes'?'sel':''}" onclick="setAte('yes')">Yes</button>
-          <button class="track-opt ${dy.ate==='close'?'sel':''}" onclick="setAte('close')">Close</button>
-          <button class="track-opt ${dy.ate==='no'?'sel':''}" onclick="setAte('no')">No</button>
-        </div>
-      </div>
-    </div>
-
+    ${draftBanner(p)}
+    ${todayCard(p)}
+    ${progressCard()}
+    ${bossCard()}
+    ${scoreCardHTML()}
+    ${sect('Quick Log')}
+    <div class="tile-row">${tiles()}</div>
+    ${nutritionCard()}
+    ${sect('Daily Check-In')}${checksHTML()}
     ${bwStrip()}
-    <button class="mini-link" onclick="go('history')">View workout log →</button>
-    <button class="mini-link" onclick="openExport()">Export for your coach →</button>
-    <button class="mini-link" onclick="go('settings')">Settings →</button>
-    <div class="footnote">${esc(P.title)} · weights in ${unit().toUpperCase()}<br>
-      ${offlineMode||!pass ? 'Local only. Tap the badge up top to connect.' : 'Progress saves to the server on every change.'}</div>
-    <input type="file" id="importFile" accept="application/json" class="hidden" onchange="handleImport(event)">
-  `;
+    ${sect('Everything else')}
+    <div class="more-grid">
+      ${[['lifts','Lifts and records'],['volume','Sets by muscle'],['goals','Goals'],['compare','Trends'],['body','Body'],['history','Workout log'],['exportWorkouts','Coach export'],['settings','Settings']].map(x => `<button class="more" onclick="${x[0]==='exportWorkouts' ? 'openExport()' : `go('${x[0]}')`}">${x[1]}<span>→</span></button>`).join('')}
+    </div>
+    <div class="footnote">You vs You ${APP_VERSION} · weights in ${unit().toUpperCase()}<br>${offlineMode || !pass ? 'Local only. Tap the badge up top to connect.' : 'Every set is saved on this phone first, then synced.'}</div>`);
 }
 
 function progressBar(){
-  if(prog() === 'ppl'){
-    let segs = '';
-    PPL.days.forEach((d,i) => {
-      const cls = i < S.pos.ppl.d ? 'done' : (i === S.pos.ppl.d ? 'cur' : '');
-      const rec = d.emphasis === 'recovery' ? ' rec' : '';
-      segs += `<div class="prog-seg ${cls}${rec}"></div>`;
-    });
-    return `<div class="prog-bar">${segs}</div>`;
-  }
-  let segs = '';
-  D.program.forEach((mm,mi) => {
-    const cls = mi < S.pos.foundation.m ? 'done' : (mi === S.pos.foundation.m ? 'cur' : '');
-    segs += `<div class="prog-seg ${cls}"></div>`;
-  });
-  return `<div class="prog-bar">${segs}</div>`;
+  if(isPPL()) return `<div class="prog-bar">${PROGRAMS[prog()].days.map((d,i) => `<div class="prog-seg ${i < S.pos.ppl.d ? 'done' : i === S.pos.ppl.d ? 'cur' : ''}${d.emphasis==='recovery'?' rec':''}"></div>`).join('')}</div>`;
+  return `<div class="prog-bar">${D.program.map((m,i) => `<div class="prog-seg ${i < S.pos.foundation.m ? 'done' : i === S.pos.foundation.m ? 'cur' : ''}"></div>`).join('')}</div>`;
 }
-
-function todayCard(cd, sessDone){
-  if(cd.circuit){
-    const c = CIRCUITS[cd.circuit];
-    const doneToday = (S.circuits[today()]||[]).some(x => x.id === cd.circuit);
-    return `
-      <div class="sect-label">Today · Recovery Day</div>
-      <div class="lift-card rec ${doneToday?'done-card':''}">
-        <div class="lift-tag">Day ${cd.label}</div>
-        <div class="lift-name">${esc(c.title)}</div>
-        <div class="lift-meta">${esc(cd.priority)}</div>
-        <button class="btn-primary warn" onclick="startCircuit('${cd.circuit}')">${doneToday?'Run it again →':'Start guided routine →'}</button>
-        ${cd.cardio ? `<button class="sub-btn" onclick="go('cardio')">Log cardio · ${esc(cd.cardio.label)}, ${esc(cd.cardio.mins)} min</button>` : ''}
-        <button class="sub-btn" onclick="skipToNext()">Skip to the next day →</button>
+function draftBanner(p){
+  const cur = draftFor(p), d = openDrafts().filter(s => !cur || s.id !== cur.id)[0];
+  if(!d) return '';
+  return `<div class="draft"><div><b>Unfinished ${esc(sessTitle(d))}</b><span>${shortDate(d.date)} · ${Object.values(d.logged).reduce((a,l) => a + l.length, 0)} sets saved</span></div>
+    <div class="draft-btns"><button class="mini-btn on" onclick="go('session',{sid:'${d.id}'})">Open</button><button class="mini-btn" onclick="closeDraft('${d.id}')">Finish as is</button></div></div>`;
+}
+function closeDraft(id){ const s = S.sessions[id]; if(!s) return; finalize(s); save(); render(); toast('Saved to your log','you can still edit it there','green'); }
+function estDuration(p){
+  const l = sessList().filter(s => s.dayId === p.dayId && s.done && s.startedAt && s.finishedAt).map(s => s.finishedAt - s.startedAt).filter(x => x > 10*60000 && x < 4*3600000).slice(-4).sort((a,b) => a-b);
+  return l.length >= 2 ? Math.round(l[Math.floor(l.length/2)]/60000) : null;
+}
+function todayCard(p){
+  const pills = isPPL() ? dayPills() : foundationPills();
+  if(p.circuit){
+    const c = CIRCUITS[p.circuit], done = Object.values(S.circ).some(x => x.date === today() && x.cid === p.circuit), rest = (S.daily[today()] || {}).rest;
+    return `${sect('Today · Recovery Day')}
+      <div class="lift-card rec ${done||rest?'done-card':''}">
+        <div class="lift-tag">${esc(p.label)}</div><div class="lift-name">${esc(c.title)}</div><div class="lift-meta">${esc(p.priority)}</div>
+        <button class="btn-primary warn" onclick="startCircuit('${p.circuit}')">${done?'Run it again →':'Start guided routine →'}</button>
+        <button class="sub-btn" onclick="go('cardio')">Optional cardio · ${esc(p.cardio.label)}, ${esc(p.cardio.mins)} min</button>
+        <button class="sub-btn" onclick="fullRest()">${rest ? 'Full rest logged ✓ · next day →' : 'Take full rest and move on →'}</button>
+        ${done ? '<button class="sub-btn" onclick="skipToNext()">Go to the next day →</button>' : ''}${pills}
       </div>`;
   }
-  const exCount = cd.exercises.length;
-  const first = exCount ? cd.exercises[0].name : '';
-  const tag = cd.emphasis === 'strength' ? 'Strength' : (cd.emphasis === 'hypertrophy' ? 'Growth' : '');
-  return `
-    <div class="sect-label">Today's Session</div>
-    <div class="lift-card ${sessDone?'done-card':''}">
-      <div class="lift-tag">${esc(cd.label)}${tag?' · '+tag:''}</div>
-      <div class="lift-name">${esc(cd.title)}</div>
-      <div class="lift-meta">${exCount} lifts · starting with ${esc(first)}</div>
-      <button class="btn-primary" onclick="enterSession()">${sessDone?'Review session →':'Enter the session →'}</button>
-      ${prog()==='ppl' ? dayPills() : foundationPills()}
+  const dr = draftFor(p), dn = !dr && doneToday(p), mins = estDuration(p), n = p.ex.reduce((a,e) => a + e.sets, 0);
+  const tag = p.emphasis === 'strength' ? ' · Strength' : p.emphasis === 'hypertrophy' ? ' · Growth' : '';
+  return `${sect("Today's Session")}
+    <div class="lift-card ${dn?'done-card':''}">
+      <div class="lift-tag">${esc(p.label)}${tag}</div><div class="lift-name">${esc(p.name)}</div>
+      <div class="lift-meta">${p.ex.length} lifts · ${n} working sets${mins ? ' · about ' + mins + ' min' : ''}</div>
+      <details class="plan-list"><summary>See the plan</summary>${p.ex.map(e => `<div><span>${esc(exName(e.id))}</span><b>${e.sets} × ${esc(e.reps||'—')}</b></div>`).join('')}</details>
+      <button class="btn-primary" onclick="enterSession()">${dr ? 'Resume workout →' : dn ? 'Start it again →' : 'Start workout →'}</button>
+      ${dn ? `<button class="sub-btn" onclick="go('workout',{sid:'${dn.id}'})">Review today's session</button>` : ''}${pills}
     </div>`;
 }
-
-function dayPills(){
-  let pills = '';
-  PPL.days.forEach((d,i) => {
-    const cur = i === S.pos.ppl.d;
-    const rec = d.emphasis === 'recovery';
-    pills += `<button class="day-pill ${cur?'cur':''} ${rec?'rec':''}" onclick="jumpPPL(${i})">
-      <span class="dp-day">${rec?'Rec':d.name.replace(' ','')}</span>${d.n}</button>`;
-  });
-  return `<div class="day-pills wrap">${pills}</div>`;
-}
+function dayPills(){ return `<div class="day-pills grid">${PROGRAMS[prog()].days.map((d,i) => `<button class="day-pill ${i===S.pos.ppl.d?'cur':''} ${d.emphasis==='recovery'?'rec':''}" onclick="jumpPPL(${i})"><span class="dp-day">${d.emphasis==='recovery'?'Rec':d.name.replace(' ','')}</span>${i+1}</button>`).join('')}</div>`; }
 function foundationPills(){
   const p = S.pos.foundation;
-  const days = D.program[p.m].weeks[p.w].days;
-  let pills = '';
-  days.forEach((dd,i) => {
-    const done = S.sessions[p.m+'-'+p.w+'-'+i] && S.sessions[p.m+'-'+p.w+'-'+i].done;
-    const cur = i === p.d;
-    pills += `<button class="day-pill ${cur?'cur':''} ${done?'done':''}" onclick="jumpFoundation(${i})">
-      <span class="dp-day">Day ${dd.day}</span>${done?'✓':(cur?'●':'·')}</button>`;
-  });
-  return `<div class="day-pills">${pills}</div>`;
+  return `<div class="day-pills">${D.program[p.m].weeks[p.w].days.map((dd,i) => { const f = p.m+'-'+p.w+'-'+i, done = Object.values(S.sessions).some(s => s.fpos === f && s.done); return `<button class="day-pill ${i===p.d?'cur':''} ${done?'done':''}" onclick="jumpFoundation(${i})"><span class="dp-day">Day ${dd.day}</span>${done?'✓':(i===p.d?'●':'·')}</button>`; }).join('')}</div>`;
+}
+function jumpPPL(i){ S.pos.ppl = { d:i }; save(); render(); }
+function jumpFoundation(i){ S.pos.foundation = Object.assign({}, S.pos.foundation, { d:i }); save(); render(); }
+function skipToNext(){ advanceDay(); save(); render(); toast('Moved on','next day ready','green'); }
+function fullRest(){ dayObj().rest = true; bankDay(today()); advanceDay(); save(); render(); toast('Full rest logged','streak intact, next day ready','green'); }
+function advanceDay(){
+  if(isPPL()){ S.pos.ppl = { d:((S.pos.ppl.d|0)+1) % 8 }; return; }
+  const p = Object.assign({}, S.pos.foundation), m = D.program[p.m], w = m.weeks[p.w];
+  if(p.d < w.days.length-1) p.d++; else if(p.w < m.weeks.length-1){ p.w++; p.d = 0; } else if(p.m < D.program.length-1){ p.m++; p.w = 0; p.d = 0; }
+  S.pos.foundation = p;
 }
 
-function jumpPPL(i){ S.pos.ppl.d = i; save(); render(); }
-function jumpFoundation(i){ S.pos.foundation.d = i; save(); render(); }
-function skipToNext(){ advanceDay(); render(); toast('Moved on','next day ready','green'); }
-
-function coreTileSub(){
-  const n = (S.circuits[today()]||[]).length;
-  return n ? n + ' done today' : 'Guided routine';
+/* What needs attention, in one card. Silent when there is nothing to say. */
+function progressCard(){
+  if(!isPPL() || !cfg('showRec')) return '';
+  const b = progressionBoard(), has = b.filter(x => x.r.last || x.r.state === 'paused');
+  if(!has.length) return '';
+  const up = b.filter(x => x.r.state === 'up' || x.r.state === 'upif'), rec = b.filter(x => x.r.state === 'recover' || x.r.state === 'review'), pain = [...new Set(b.filter(x => x.r.state === 'paused').map(x => x.id))];
+  const cut = dayStr(8), pr = new Set(); sessList().filter(s => s.date >= cut).forEach(s => prsIn(s.id).filter(r => r.type === 'weight' || r.type === 'reps').forEach(r => pr.add(r.ex)));
+  const row = (cls, n, t) => n ? `<div class="pg-row ${cls}"><b>${n}</b><span>${t}</span></div>` : '';
+  const f = fatigueCheck();
+  return `<button class="pg-card" onclick="go('board')"><div class="pg-top"><span>Progression</span><span class="pg-go">See all →</span></div>
+    ${row('up', up.length, 'ready for more weight: ' + up.slice(0,3).map(x => esc(exName(x.id))).join(', ') + (up.length > 3 ? '…' : ''))}
+    ${row('pr', pr.size, 'with a new record in the last 8 days: ' + [...pr].slice(0,3).map(x => esc(exName(x))).join(', ') + (pr.size > 3 ? '…' : ''))}
+    ${row('warn', rec.length, 'worth a second look: ' + rec.slice(0,2).map(x => esc(exName(x.id))).join(', '))}
+    ${row('bad', pain.length, 'paused for pain or technique: ' + pain.slice(0,2).map(x => esc(exName(x))).join(', '))}
+    ${!up.length && !pr.size && !rec.length && !pain.length ? '<div class="pg-row"><span>Holding steady. Keep building reps.</span></div>' : ''}
+    ${f.flag ? '<div class="pg-note">Several lifts are sliding at once. That looks like built-up fatigue. Consider a deload from the program menu.</div>' : ''}</button>`;
 }
-function cardioTileSub(){
-  const t = (S.cardio||[]).filter(c => c.date === today());
-  if(t.length) return t.reduce((a,c)=>a+(c.mins||0),0) + ' min today';
-  const last = (S.cardio||[])[S.cardio.length-1];
-  return last ? 'Last ' + last.mins + ' min' : 'Log a session';
+function bossCard(){
+  const g = S.goals[cfg('primaryGoal')] || Object.values(S.goals).filter(g => !g.archived)[0]; if(!g) return '';
+  const st = goalStatus(g);
+  return `<button class="boss ${st.done?'won':''}" onclick="go('goals')"><div class="boss-tag">${st.done ? '★ Boss beaten ' + shortDate(st.done.date) : 'Boss fight'}</div><div class="boss-name">${esc(g.title)}</div>
+    <div class="boss-row"><div><small>Target</small>${esc(goalTarget(g))}</div><div><small>Closest so far</small>${st.best ? esc(st.best) : 'Nothing logged yet'}</div></div></button>`;
 }
-function macroTileSub(){
-  const m = S.macros[today()];
-  if(!m) return 'Nothing logged';
-  return (m.kcal||0) + ' kcal · ' + (m.protein||0) + 'g P';
+function tiles(){
+  const t = today(), core = Object.values(S.circ).filter(x => x.date === t).length, cd = Object.values(S.cardio).filter(c => c.date === t), m = S.macros[t], r = (S.daily[t] || {}).rest;
+  const T = (c,i,n,s,f) => `<button class="tile ${c}" onclick="${f}"><div class="tile-ico">${i}</div><div class="tile-name">${n}</div><div class="tile-sub">${s}</div></button>`;
+  return T('core','◴','Core', core ? core + ' done' : 'Guided',"go('circuitList')") + T('cardio','▲','Cardio', cd.length ? cd.reduce((a,c) => a + (c.mins||0),0) + ' min' : 'Log it',"go('cardio')")
+    + T('macro','◇','Macros', m ? 'Logged ✓' : 'Log it',"go('macros')") + T('rest ' + (r?'on':''),'🌿','Rest', r ? 'Logged ✓' : 'Keeps streak','toggleRest()');
 }
-
-/* ============ PROGRAM MENU ============ */
-
-function openProgramMenu(){
-  const m = document.createElement('div');
-  m.className = 'modal-bg'; m.id = 'progModal';
-  const cards = Object.keys(PROGRAMS).map(id => {
-    const P = PROGRAMS[id];
-    const on = id === prog();
-    return `<button class="prog-card ${on?'on':''}" onclick="switchProgram('${id}')">
-      <div class="pc-top"><div class="pc-title">${esc(P.title)}</div>${on?'<span class="pc-on">Active</span>':''}</div>
-      <div class="pc-sub">${esc(P.blurb)}</div></button>`;
-  }).join('');
-  const posCtl = prog() === 'ppl'
-    ? `<div class="modal-sub" style="margin-top:14px">Currently on Day ${S.pos.ppl.d+1} of 8. Tap any day chip on the home card to jump.</div>`
-    : `<button class="modal-btn cancel" style="width:100%;margin-top:12px" onclick="closeProgramMenu();openPosPicker()">Change month / week / day</button>`;
-  m.innerHTML = `<div class="modal">
-    <div class="modal-title">Choose a program</div>
-    <div class="modal-sub">Your lift history is shared. A bench press PR counts in both programs.</div>
-    ${cards}
-    ${posCtl}
-    <button class="modal-btn cancel" style="width:100%;margin-top:12px" onclick="closeProgramMenu()">Close</button>
-  </div>`;
-  document.body.appendChild(m);
-  m.addEventListener('click', e => { if(e.target === m) closeProgramMenu(); });
+function checksHTML(){
+  const dy = S.daily[today()] || {};
+  return `<div class="checks"><div class="check water ${dy.water?'on':''}" onclick="toggleWater()"><div class="check-top"><div class="check-q">Drank enough water?</div><div class="check-icon">💧</div></div><div class="check-state">${dy.water?'Locked in ✓':'Tap to log'}</div></div>
+    <div class="check"><div class="check-top"><div class="check-q">Ate on track?</div><div class="check-icon">🍽️</div></div><div class="track-opts">${[['yes','Yes'],['close','Close'],['no','No']].map(x => `<button class="track-opt ${dy.ate===x[0]?'sel':''}" data-v="${x[0]}" onclick="setAte('${x[0]}')">${x[1]}</button>`).join('')}</div></div></div>`;
 }
-function closeProgramMenu(){ const m = document.getElementById('progModal'); if(m) m.remove(); }
-
-function openPosPicker(){
-  const m = document.createElement('div');
-  m.className = 'modal-bg'; m.id = 'posModal';
-  const p = S.pos.foundation;
-  const monthOpts = D.program.map((mm,i)=>`<option value="${i}" ${i===p.m?'selected':''}>Month ${mm.index} · ${mm.phase}</option>`).join('');
-  const weekOpts = D.program[p.m].weeks.map((ww,i)=>`<option value="${i}" ${i===p.w?'selected':''}>Week ${ww.week}</option>`).join('');
-  const dayOpts = D.program[p.m].weeks[p.w].days.map((dd,i)=>`<option value="${i}" ${i===p.d?'selected':''}>Day ${dd.day}</option>`).join('');
-  m.innerHTML = `<div class="modal">
-    <div class="modal-title">Where are you?</div>
-    <div class="modal-sub">Set your place in the Foundation program. Nothing already logged is affected.</div>
-    <select class="sel" id="posM" onchange="posMonthChange()">${monthOpts}</select>
-    <select class="sel" id="posW">${weekOpts}</select>
-    <select class="sel" id="posD">${dayOpts}</select>
-    <div class="modal-row" style="margin-top:14px">
-      <button class="modal-btn cancel" onclick="closePos()">Cancel</button>
-      <button class="modal-btn save" onclick="savePos()">Set</button>
-    </div></div>`;
-  document.body.appendChild(m);
-  m.addEventListener('click', e => { if(e.target === m) closePos(); });
-}
-function posMonthChange(){
-  const mi = parseInt(document.getElementById('posM').value);
-  document.getElementById('posW').innerHTML = D.program[mi].weeks.map((ww,i)=>`<option value="${i}">Week ${ww.week}</option>`).join('');
-  document.getElementById('posD').innerHTML = D.program[mi].weeks[0].days.map((dd,i)=>`<option value="${i}">Day ${dd.day}</option>`).join('');
-}
-function closePos(){ const m = document.getElementById('posModal'); if(m) m.remove(); }
-function savePos(){
-  S.pos.foundation = {
-    m: parseInt(document.getElementById('posM').value),
-    w: parseInt(document.getElementById('posW').value),
-    d: parseInt(document.getElementById('posD').value)
-  };
-  S.program = 'foundation';
-  save(); closePos(); render();
-}
+function toggleWater(){ const d = dayObj(); d.water = !d.water; save(); render(); }
+function setAte(v){ const d = dayObj(); d.ate = d.ate === v ? null : v; save(); render(); }
+function toggleRest(){ const d = dayObj(); d.rest = !d.rest; bankDay(today()); save(); render(); if(d.rest) toast('Rest day logged','streak intact, recovery counts','green'); }
+/* Rest-day points exist only while the day is logged as rest and has no workout. */
+function bankDay(d){ const y = S.daily[d] || {}, k = 'rest:' + d; if(y.rest && !y.workout){ if(!S.ledger[k]) S.ledger[k] = { d, l:'Rest day', p:pts('rest'), v:2, k:'rest' }; } else delete S.ledger[k]; }
 
 /* ============ SETTINGS ============ */
 
+function setCfg(k, v){ S.set[k] = v; save(); render(); }
+function sw(k, label, note){ return `<button class="sw-row" onclick="setCfg('${k}',${!cfg(k)})"><span>${label}${note?`<small>${note}</small>`:''}</span><i class="sw ${cfg(k)?'on':''}"></i></button>`; }
 function renderSettings(){
-  const u = unit();
-  document.getElementById('app').innerHTML = `
-    <div class="shead"><button class="back" onclick="backHome()">← Back</button>
-      <div class="shead-meta">Settings</div></div>
-    <div class="stitle">Settings</div>
-
-    <div class="sect-label">Weight Units</div>
-    <div class="set-card">
-      <div class="switch units">
-        <button class="switch-btn ${u==='lb'?'active':''}" onclick="setUnit('lb')">Pounds</button>
-        <button class="switch-btn ${u==='kg'?'active':''}" onclick="setUnit('kg')">Kilograms</button>
-      </div>
-      <div class="set-note">Everything you have already logged is converted on the fly. Nothing is rewritten, so switching back and forth is always safe.</div>
-    </div>
-
-    <div class="sect-label">Quick Converter</div>
-    <div class="set-card">
-      <div class="conv-row">
-        <input class="modal-inp conv-inp" id="cvLb" inputmode="decimal" type="number" placeholder="lb" oninput="convFrom('lb')">
-        <div class="conv-eq">=</div>
-        <input class="modal-inp conv-inp" id="cvKg" inputmode="decimal" type="number" placeholder="kg" oninput="convFrom('kg')">
-      </div>
-      <div class="conv-ref">
-        <span>20 kg = 44.1 lb</span><span>60 kg = 132.3 lb</span><span>100 kg = 220.5 lb</span>
-      </div>
-    </div>
-
-    <div class="sect-label">Data</div>
-    <div class="set-card">
-      <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="openSyncMenu()">Sync and backup menu</button>
-      <button class="modal-btn cancel" style="width:100%;margin-bottom:9px" onclick="go('diag')">Sync diagnostics</button>
-      <div class="set-note">${Object.keys(S.sessions).length} sessions · ${(S.cardio||[]).length} cardio entries · ${Object.keys(S.circuits||{}).length} circuit days · ${(S.bw||[]).length} weigh-ins</div>
-    </div>
-    <div style="height:40px"></div>
-    <input type="file" id="importFile" accept="application/json" class="hidden" onchange="handleImport(event)">`;
+  const u = unit(), amb = ambiguities();
+  paint(`${head('Settings')}<div class="stitle">Settings</div>
+    <div class="travel-intro">Everything here already has a sensible default. You never need to open this to train.</div>
+    ${sect('Weight units')}<div class="set-card">
+      <div class="switch units"><button class="switch-btn ${u==='lb'?'active on':''}" onclick="setUnit('lb')">Pounds</button><button class="switch-btn ${u==='kg'?'active on':''}" onclick="setUnit('kg')">Kilograms</button></div>
+      <div class="set-note">Every set stays stored exactly as you typed it. Switching only changes what you see.</div>
+      <div class="conv-row" style="margin-top:12px"><input class="modal-inp conv-inp" id="cvLb" inputmode="decimal" type="number" placeholder="lb" oninput="convFrom('lb')"><div class="conv-eq">=</div><input class="modal-inp conv-inp" id="cvKg" inputmode="decimal" type="number" placeholder="kg" oninput="convFrom('kg')"></div></div>
+    ${sect('During a workout')}<div class="set-card">
+      ${sw('restTimer','Rest timer','Starts when you finish typing a set')}${sw('vibrate','Vibrate','iPhones do not allow this for web apps')}${sw('sound','Beep when rest ends','Only while the app is on screen')}
+      ${sw('showRec','Weight recommendations')}${sw('showRir','RIR row on each lift')}${sw('setQuality','Per-set RIR and technique','Tap the mark beside a set')}</div>
+    ${sect('Default rest, seconds')}<div class="set-card"><div class="field-row">${[['restHeavy','Heavy bench, squat'],['restComp','Other compounds'],['restIso','Isolation']].map(x => `<label class="field"><span>${x[1]}</span><input class="modal-inp sm" id="s_${x[0]}" type="number" inputmode="numeric" value="${cfg(x[0])}" onchange="saveNum('${x[0]}','s_${x[0]}',15,900)"></label>`).join('')}</div></div>
+    ${sect('Program')}<div class="set-card"><button class="modal-btn cancel wide" onclick="openProgramMenu()">Choose program or deload</button><button class="modal-btn cancel wide" onclick="go('program')">Edit the program</button><button class="modal-btn cancel wide" onclick="go('lifts')">Lift settings (weight steps, rest, what the weight means)</button><button class="modal-btn cancel wide" onclick="go('goals')">Boss fights</button></div>
+    ${sect('Sets by muscle')}<div class="set-card"><div class="field-row">
+      <label class="field"><span>Indirect set counts as</span><input class="modal-inp sm" id="sInd" type="number" step="0.05" inputmode="decimal" value="${cfg('indirect')}" onchange="saveNum('indirect','sInd',0,1)"></label>
+      <label class="field"><span>Guide low (week)</span><input class="modal-inp sm" id="sLo" type="number" inputmode="numeric" value="${cfg('volLo')}" onchange="saveNum('volLo','sLo',0,60)"></label>
+      <label class="field"><span>Guide high</span><input class="modal-inp sm" id="sHi" type="number" inputmode="numeric" value="${cfg('volHi')}" onchange="saveNum('volHi','sHi',0,60)"></label></div>
+      <div class="set-note">A rough guide, not a pass mark. You can set a different range for any muscle on its own screen.</div></div>
+    ${sect('Points')}<div class="set-card"><div class="pt-grid">${Object.entries({hardSet:'Working set',heavySet:'Heavy set',progress:'Lift up on last time',pr:'New record',session:'Session',checkin:'Check-in',rotation:'Full rotation',cardio:'Cardio',circuit:'Core routine',rest:'Rest day'}).map(([k,l]) => `<label class="field"><span>${l}</span><input class="modal-inp sm" id="pt_${k}" type="number" inputmode="numeric" value="${pts(k)}" onchange="savePts('${k}')"></label>`).join('')}</div><div class="set-note">Applies from now on. Points you already earned never change.</div></div>
+    ${sect('Food and phase')}<div class="set-card"><button class="modal-btn cancel wide" onclick="go('macros')">Targets and training phase</button></div>
+    ${sect('What the coach export includes')}<div class="set-card">${sw('xpBW','Bodyweight')}${sw('xpFood','Food averages')}${sw('xpCardio','Cardio and recovery')}${sw('xpGoals','Boss fights')}${sw('xpPoints','Motivation score')}<div class="set-note">Workouts, records, pain and context are always included.</div></div>
+    ${sect('Share card')}<div class="set-card"><label class="field"><span>Name on record cards (optional)</span><input class="modal-inp sm" id="sName" type="text" maxlength="24" value="${esc(cfg('athlete'))}" onchange="S.set.athlete=val('sName').trim();save()"></label></div>
+    ${sect('Data')}<div class="set-card"><button class="modal-btn cancel wide" onclick="openSyncMenu()">Sync, backup and restore</button><button class="modal-btn cancel wide" onclick="go('diag')">Sync diagnostics</button>
+      <div class="set-note">${sessList().length} sessions · ${Object.keys(S.cardio).length} cardio · ${Object.keys(S.circ).length} routines · ${Object.keys(S.bw).length} weigh-ins · ${fmt(lifetimePoints())} lifetime points</div></div>
+    ${amb.length ? sect('Old records I could not settle') + `<div class="set-card">${amb.map(a => `<div class="amb">${esc(a.text)}${a.kind==='merge' ? `<button class="mini-btn" onclick="mergeLift('${a.id}','${a.to}')">Same lift</button>` : ''}</div>`).join('')}</div>` : ''}
+    ${Object.keys(S.alias).length ? sect('Joined lifts') + `<div class="set-card">${Object.keys(S.alias).map(k => `<div class="amb">${esc(EXDB[k] ? EXDB[k].name : k)} counts as ${esc(exName(k))}<button class="mini-btn" onclick="delete S.alias['${k}'];save();render()">Undo</button></div>`).join('')}</div>` : ''}
+    <div style="height:40px"></div>`);
 }
-function setUnit(u){ if(unit()===u) return; S.units = u; save(); render(); }
-function convFrom(src){
-  const lbEl = document.getElementById('cvLb'), kgEl = document.getElementById('cvKg');
-  if(src === 'lb'){
-    const v = parseFloat(lbEl.value);
-    kgEl.value = isNaN(v) ? '' : (Math.round(v/LB_PER_KG*10)/10);
-  } else {
-    const v = parseFloat(kgEl.value);
-    lbEl.value = isNaN(v) ? '' : (Math.round(v*LB_PER_KG*10)/10);
-  }
-}
-
-/* ============ HOME ACTIONS ============ */
-
-function toggleWater(){ const dy = dayObj(); dy.water = !dy.water; touchStreak(); save(); render(); }
-function setAte(v){ const dy = dayObj(); dy.ate = dy.ate === v ? null : v; touchStreak(); save(); render(); }
-function toggleRest(){
-  const dy = dayObj();
-  dy.rest = !dy.rest;
-  touchStreak(); save(); render();
-  if(dy.rest) toast('Rest day logged', 'streak intact, recovery counts', 'green');
-}
-function markWorkoutDay(){ const dy = dayObj(); dy.workout = true; }
-
-function liveStreak(){
-  if(!S.lastStreakDate) return 0;
-  const t = today(), y = dayStr(1);
-  if(S.lastStreakDate === t || S.lastStreakDate === y) return S.streak;
-  return 0;
-}
-function touchStreak(){
-  const dy = dayObj();
-  if(dy.workout || dy.travel || dy.rest || dy.core){
-    const t = today();
-    if(S.lastStreakDate !== t){
-      S.streak = (S.lastStreakDate === dayStr(1)) ? S.streak+1 : 1;
-      S.lastStreakDate = t;
-    }
-  }
-}
-
-function bwStrip(){
-  const arr = S.bw || [];
-  const latest = arr.length ? arr[arr.length-1].lb : null;
-  let trend = '', cls = 'flat';
-  if(arr.length >= 2){
-    const diff = latest - arr[0].lb;
-    if(diff < -0.05){ cls='down'; trend='▼ '+Math.abs(diff).toFixed(1)+' lb'; }
-    else if(diff > 0.05){ cls='up'; trend='▲ '+diff.toFixed(1)+' lb'; }
-    else { cls='flat'; trend='— steady'; }
-  }
-  const shown = latest===null ? '—' : (unit()==='kg' ? (Math.round(latest/LB_PER_KG*10)/10) : latest);
-  return `<div class="bw-strip">
-    <div onclick="go('bwgraph')" style="flex:1"><div class="bw-label">Bodyweight</div>
-      <div class="bw-val">${shown} <small>${unit()}</small></div></div>
-    <div style="text-align:right" onclick="go('bwgraph')">
-      <div class="bw-trend ${cls}">${trend||'Tap to see graph'}</div></div>
-    <button class="modal-btn save" style="flex:0;margin-left:14px;padding:11px 16px;font-size:14px" onclick="event.stopPropagation();logBW()">Log +</button>
-  </div>`;
-}
-
-function logBW(){
-  const m = document.createElement('div');
-  m.className = 'modal-bg'; m.id = 'bwModal';
-  m.innerHTML = `<div class="modal">
-    <div class="modal-title">Log Bodyweight</div>
-    <div class="modal-sub">${new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})} · entering in ${unit()}</div>
-    <input class="modal-inp" id="bwInput" inputmode="decimal" type="number" placeholder="${unit()}">
-    <div class="modal-row">
-      <button class="modal-btn cancel" onclick="closeBW()">Cancel</button>
-      <button class="modal-btn save" onclick="saveBW()">Save</button>
-    </div></div>`;
-  document.body.appendChild(m);
-  setTimeout(() => { const i = document.getElementById('bwInput'); if(i) i.focus(); }, 50);
-  m.addEventListener('click', e => { if(e.target === m) closeBW(); });
-}
-function closeBW(){ const m = document.getElementById('bwModal'); if(m) m.remove(); }
-function saveBW(){
-  const v = parseFloat(document.getElementById('bwInput').value);
-  if(isNaN(v) || v <= 0){ closeBW(); return; }
-  const lb = unit()==='kg' ? v*LB_PER_KG : v;
-  const t = today();
-  const idx = S.bw.findIndex(e => e.date === t);
-  if(idx >= 0) S.bw[idx].lb = Math.round(lb*10)/10; else S.bw.push({ date:t, lb:Math.round(lb*10)/10 });
-  S.bw.sort((a,b) => a.date < b.date ? -1 : 1);
-  save(); closeBW(); render();
-}
-
-/* ============ SESSION ============ */
-
-let sessionClock = null;
-let peakHit = {};
-
-function enterSession(){
-  const key = sessionKey();
-  S.sessions[key] = S.sessions[key] || { logged:{}, done:false, prog: prog() };
-  const sess = S.sessions[key];
-  const stale = sess.startedAt && (
-    new Date(sess.startedAt).toDateString() !== new Date().toDateString() ||
-    Date.now() - sess.startedAt > 6*3600000
-  );
-  if(!sess.startedAt || (stale && !sess.done)){ sess.startedAt = Date.now(); save(); }
-  peakHit = {};
-  go('session');
-}
-
-function startSessionClock(){
-  stopSessionClock();
-  sessionClock = setInterval(() => {
-    const el = document.getElementById('sessClock');
-    const sess = S.sessions[sessionKey()];
-    if(el && sess && sess.startedAt) el.textContent = fmtClock(Date.now() - sess.startedAt);
-  }, 1000);
-}
-function stopSessionClock(){ if(sessionClock){ clearInterval(sessionClock); sessionClock = null; } }
-
-function renderSession(){
-  const cd = curDay();
-  const key = sessionKey();
-  S.sessions[key] = S.sessions[key] || { logged:{}, done:false, prog: prog() };
-  const sess = S.sessions[key];
-  const logged = sess.logged;
-  const tag = cd.emphasis === 'strength' ? 'Strength emphasis'
-            : cd.emphasis === 'hypertrophy' ? 'Growth emphasis' : '';
-
-  let html = `
-    <div class="shead"><button class="back" onclick="backHome()">← Exit</button>
-      <div class="shead-meta">${esc(cd.sub)}</div></div>
-    <div class="stitle">${esc(cd.title)}</div>
-    ${tag?`<div class="emph ${cd.emphasis}">${tag} · ${esc(cd.priority||'')}</div>`:''}
-    <div class="meter">
-      <div class="meter-row">
-        <div class="meter-label">Session progress</div>
-        <div class="clock-wrap">
-          <span class="clock-start">Started ${sess.startedAt ? fmtTimeOfDay(sess.startedAt) : '—'}</span>
-          <span class="clock" id="sessClock">${sess.startedAt ? fmtClock(Date.now()-sess.startedAt) : '0:00'}</span>
-        </div>
-        <button class="unit-chip" onclick="toggleUnits()">${unit().toUpperCase()}</button>
-        <div class="meter-pct" id="pct">0%</div>
-      </div>
-      <div class="meter-bar"><div class="meter-fill" id="fill"></div></div>
-    </div>`;
-
-  cd.exercises.forEach((ex, ei) => {
-    const name = ex.name;
-    const t = targetFor(name, key);
-    const repMode = t.repMode;
-    const mr = minRep(ex.targetReps);
-    const existing = logged[name] || [];
-    const setCount = Math.max(existing.length, ex.sets || 3);
-    const meta = META[name];
-
-    let ttb;
-    if(t.work > 0){
-      const label = repMode ? 'Reps to beat' : 'Work to beat';
-      const num = repMode ? t.str : `${esc(t.str)} <span class="ttb-work">= ${fmt(t.work)}</span>`;
-      const src = t.source === 'seed' ? '<span class="est">from old log</span>' : (t.inferred ? '<span class="est">est</span>' : '');
-      ttb = `<div class="ttb"><span class="ttb-icon">🎯</span>
-        <span class="ttb-label">${label}</span>
-        <span class="ttb-num">${num}${src}</span></div>`;
-    } else {
-      ttb = `<div class="ttb first"><span class="ttb-icon">⚑</span>
-        <span class="ttb-label">First time</span><span class="ttb-num">Set your baseline</span></div>`;
-    }
-    const peakLine = t.peak > 0
-      ? `<div class="peakline"><span class="star">★</span> All-time peak ${esc(t.peakStr)} — the boss fight</div>` : '';
-
-    const cueBlock = meta ? `
-      <button class="cue-btn" onclick="toggleCue(${ei})">Form cue</button>
-      <div class="cue-panel hidden" id="cue${ei}">
-        <div class="cue-muscle">Feel it in: <b>${esc(meta[0])}</b></div>
-        <div class="cue-text">${esc(meta[1])}</div>
-        ${meta[2] ? `<div class="cue-warm"><b>Warm-up</b> ${esc(meta[2])}</div>` : ''}
-      </div>` : '';
-
-    let rows = '';
-    for(let si=0; si<setCount; si++) rows += buildRow(si+1, repMode, existing[si] || {}, mr, t, name);
-
-    html += `<div class="ex ${repMode?'repmode':''}" id="ex${ei}" data-name="${encodeURIComponent(name)}" data-target="${t.work}" data-peak="${t.peak}" data-rep="${repMode?1:0}">
-      <div class="ex-head">
-        <div>
-          <div class="ex-letter">${esc(ex.group||'')}</div>
-          <div class="ex-name">${esc(name)}</div>
-          <div class="ex-reps">${ex.sets?ex.sets+' sets · ':''}Target reps <b>${esc(ex.targetReps||'—')}</b>${repMode?' · <span style="color:var(--hold)">reps only</span>':''}</div>
-        </div>
-        <button class="mode-toggle" title="Switch between weight and reps only" onclick="toggleRepOnly(decodeURIComponent('${encodeURIComponent(name)}'))">${repMode?'reps':'lbs'}</button>
-      </div>
-      ${ttb}${peakLine}${cueBlock}
-      <div class="set-row head ${repMode?'reps-only':''}"><div></div>${repMode?'':`<div class="set-h">Weight (${unit()})</div>`}<div class="set-h">Reps</div><div></div></div>
-      ${rows}
-      <button class="addset" onclick="addSet(${ei})">+ Add set</button>
-      ${rirRow(name)}
-      <div class="ex-result under" id="res${ei}">${resultPlaceholder(t)}</div>
-    </div>`;
-  });
-
-  html += `<div style="height:100px"></div>
-    <div class="finish-bar"><button class="btn-primary" id="finishBtn" onclick="finishSession()">Finish session</button></div>`;
-
-  document.getElementById('app').innerHTML = html;
-  document.querySelectorAll('.ex').forEach(ex => rollup(ex));
-  refreshMeter();
-  startSessionClock();
-}
-
-function buildRow(n, repMode, e0, mr, t, name){
-  const cls = 'set-row' + (repMode ? ' reps-only' : '');
-  const repPh = mr != null ? mr : '—';
-  const wPh = (!repMode && t && t.work > 0 && mr) ? roundFor(fromLb(t.work/mr, unit()), unit()) : '—';
-  const wVal = (e0 && e0.w != null && !isNaN(e0.w)) ? roundFor(fromLb(setLb(e0), unit()), unit()) : '';
-  const wField = repMode ? '' :
-    `<input class="inp" inputmode="decimal" type="number" step="any" placeholder="${wPh}" value="${wVal}" oninput="judge(this)">`;
-  const repPhFinal = repMode && t && t.work > 0 ? t.work : repPh;
-  return `<div class="${cls}">
-    <div class="set-n">${n}</div>
-    ${wField}
-    <input class="inp" inputmode="numeric" type="number" placeholder="${repPhFinal}" value="${e0.r != null ? e0.r : ''}" oninput="judge(this)">
-    <div class="set-mark"><span class="dot"></span></div></div>`;
-}
-
-/* Reps left in the tank on the final hard working set, warm-ups excluded.
-   Optional and blank by default: one tap, no popup, no prompt to fill it in. */
-function rirRow(name){
-  const key = sessionKey();
-  const cur = (S.sessions[key] && S.sessions[key].rir) ? S.sessions[key].rir[name] : undefined;
-  const chips = [0,1,2,3,4].map(v =>
-    `<button class="rir-chip ${cur===v?'sel':''}" data-rx="${esc(name)}" data-v="${v}"
-      onclick="setRIR(decodeURIComponent('${encodeURIComponent(name)}'),${v})">${v===4?'4+':v}</button>`
-  ).join('');
-  return `<div class="rir-row">
-    <span class="rir-label">RIR<small>last hard set</small></span>
-    <div class="rir-chips">${chips}</div>
-  </div>`;
-}
-
-function setRIR(name, v){
-  const key = sessionKey();
-  S.sessions[key] = S.sessions[key] || { logged:{}, done:false, prog: prog() };
-  const sess = S.sessions[key];
-  sess.rir = sess.rir || {};
-  if(sess.rir[name] === v) delete sess.rir[name];   // tapping the same chip clears it
-  else sess.rir[name] = v;
-  save();
-  // Repaint just this exercise's chips. A full re-render would throw away the
-  // scroll position, which is the last thing you want mid-workout.
-  const cur = sess.rir[name];
-  document.querySelectorAll('.rir-chip').forEach(el => {
-    if(el.dataset.rx !== name) return;
-    el.classList.toggle('sel', Number(el.dataset.v) === cur);
-  });
-}
-
-function resultPlaceholder(t){
-  if(t.work > 0) return t.repMode ? 'Beat '+fmt(t.work)+' reps on any set' : 'Beat '+fmt(t.work)+' of work on any set';
-  return 'No target yet — today sets the bar';
-}
-
-function toggleCue(ei){ const p = document.getElementById('cue'+ei); if(p) p.classList.toggle('hidden'); }
-
-function addSet(ei){
-  const ex = document.getElementById('ex'+ei);
-  const repMode = ex.dataset.rep === '1';
-  const n = ex.querySelectorAll('.set-row:not(.head)').length + 1;
-  const div = document.createElement('div');
-  div.className = 'set-row' + (repMode ? ' reps-only' : '');
-  div.innerHTML = `<div class="set-n">${n}</div>
-    ${repMode ? '' : '<input class="inp" inputmode="decimal" type="number" step="any" placeholder="—" oninput="judge(this)">'}
-    <input class="inp" inputmode="numeric" type="number" placeholder="—" oninput="judge(this)">
-    <div class="set-mark"><span class="dot"></span></div>`;
-  ex.querySelector('.addset').before(div);
-}
-
-/* Reads a row. Weight is typed in whatever unit is on screen, and the
-   unit is stored with the number so nothing drifts on conversion. */
-function readRow(row, repMode){
-  const inputs = row.querySelectorAll('.inp');
-  if(repMode){
-    const r = parseFloat(inputs[0].value);
-    return { w:null, r: isNaN(r) ? null : r };
-  }
-  const w = parseFloat(inputs[0].value);
-  const r = parseFloat(inputs[1].value);
-  return { w: isNaN(w) ? null : w, u: unit(), r: isNaN(r) ? null : r };
-}
-
-function judge(input){
-  rollup(input.closest('.ex'));
-  persistSession();
-}
-
-function rollup(ex){
-  const repMode = ex.dataset.rep === '1';
-  const name = decodeURIComponent(ex.dataset.name);
-  const target = parseFloat(ex.dataset.target) || 0;
-  const peak = parseFloat(ex.dataset.peak) || 0;
-  const rows = [...ex.querySelectorAll('.set-row:not(.head)')];
-  const res = ex.querySelector('.ex-result');
-
-  let best = 0, bestStr = '';
-
-  rows.forEach(row => {
-    const s = readRow(row, repMode);
-    const wk = setWork(name, s);
-    const mark = row.querySelector('.set-mark');
-    row.classList.remove('won','held','under','peakset');
-    if(!isLogged(name, s)){ mark.innerHTML = '<span class="dot"></span>'; return; }
-    if(wk > best){ best = wk; bestStr = setStr(name, s); }
-    if(peak > 0 && wk > peak){ row.classList.add('peakset'); mark.textContent = '★'; }
-    else if(target > 0 && wk > target){ row.classList.add('won'); mark.textContent = '▲'; }
-    else if(target > 0 && Math.abs(wk - target) < 0.01){ row.classList.add('held'); mark.textContent = '='; }
-    else if(target > 0){ row.classList.add('under'); mark.textContent = '·'; }
-    else { row.classList.add('won'); mark.textContent = '▲'; }
-  });
-
-  ex.classList.remove('beaten','peaked');
-  res.classList.remove('win','peak','hold','under');
-
-  if(best === 0){
-    res.classList.add('under');
-    res.textContent = resultPlaceholder({ work:target, repMode });
-    return;
-  }
-  const unitLabel = repMode ? '' : ' work';
-  if(peak > 0 && best > peak){
-    ex.classList.add('peaked'); res.classList.add('peak');
-    res.textContent = '★ NEW PEAK — ' + bestStr;
-    if(!peakHit[ex.id]){ peakHit[ex.id] = true; toast('★ New Peak — ' + ex.querySelector('.ex-name').textContent, 'boss fight won','peak'); buzz([120,60,120]); }
-  } else if(target > 0 && best > target){
-    ex.classList.add('beaten'); res.classList.add('win');
-    res.textContent = '▲ Beaten — ' + bestStr + ' = ' + fmt(best) + unitLabel;
-    peakHit[ex.id] = false;
-  } else if(target > 0 && Math.abs(best - target) < 0.01){
-    res.classList.add('hold'); res.textContent = '= Held the line — ' + fmt(best);
-  } else if(target > 0){
-    res.classList.add('under'); res.textContent = 'Logged ' + fmt(best) + ' — bar stays at ' + fmt(target);
-  } else {
-    ex.classList.add('beaten'); res.classList.add('win');
-    res.textContent = 'Baseline set — ' + bestStr;
-  }
-}
-
-function persistSession(){
-  const key = sessionKey();
-  S.sessions[key] = S.sessions[key] || { logged:{}, done:false, prog: prog() };
-  document.querySelectorAll('.ex').forEach(ex => {
-    const name = decodeURIComponent(ex.dataset.name);
-    const repMode = ex.dataset.rep === '1';
-    const sets = [];
-    ex.querySelectorAll('.set-row:not(.head)').forEach(row => {
-      const s = readRow(row, repMode);
-      if(isLogged(name, s)) sets.push(s);
-    });
-    if(sets.length) S.sessions[key].logged[name] = sets;
-    else delete S.sessions[key].logged[name];
-  });
-  save();
-  refreshMeter();
-}
-
-function refreshMeter(){
-  const exs = [...document.querySelectorAll('.ex')];
-  if(!exs.length) return;
-  let done = 0;
-  exs.forEach(ex => {
-    const name = decodeURIComponent(ex.dataset.name);
-    const repMode = ex.dataset.rep === '1';
-    if([...ex.querySelectorAll('.set-row:not(.head)')].some(row => isLogged(name, readRow(row, repMode)))) done++;
-  });
-  const pct = Math.round(done/exs.length*100);
-  const pe = document.getElementById('pct'), fe = document.getElementById('fill'), fb = document.getElementById('finishBtn');
-  if(pe) pe.textContent = pct+'%';
-  if(fe) fe.style.width = pct+'%';
-  if(fb) fb.textContent = done === exs.length ? 'Finish session ✓' : 'Finish — '+done+' of '+exs.length+' done';
-}
-
-/* ============ FINISH + SUMMARY ============ */
-
-function finishSession(){
-  const key = sessionKey();
-  persistSession();
-  const sess = S.sessions[key];
-  const cd = curDay();
-  const startedAt = sess.startedAt || Date.now();
-  const endedAt = Date.now();
-
-  let totalWork = 0, setCount = 0, prs = [], beaten = 0, exLogged = 0;
-
-  cd.exercises.forEach(ex => {
-    const name = ex.name;
-    const sets = sess.logged[name];
-    if(!sets || !sets.length) return;
-    exLogged++;
-    const t = targetFor(name, key);
-    let best = 0, bestStr = '';
-    sets.forEach(s => {
-      const wk = setWork(name, s);
-      totalWork += wk; setCount++;
-      if(wk > best){ best = wk; bestStr = setStr(name, s); }
-    });
-    if(t.peak > 0 && best > t.peak) prs.push({ name, str: bestStr, work: best, old: t.peak, repMode: t.repMode });
-    else if(t.work > 0 && best > t.work) beaten++;
-    else if(t.work === 0) beaten++;
-  });
-
-  summaryData = {
-    key, startedAt, endedAt, elapsed: endedAt - startedAt,
-    totalWork, setCount, prs, beaten, exLogged,
-    exTotal: cd.exercises.length,
-    label: cd.label,
-    pump: sess.pump || null,
-    checkin: Object.assign({}, sess.checkin || {})
-  };
-  go('summary');
-}
-
-function renderSummary(){
-  const s = summaryData;
-  if(!s){ backHome(); return; }
-
-  const prRows = s.prs.map(p => `
-    <div class="pr-row">
-      <div class="pr-name">${esc(p.name)}</div>
-      <div class="pr-val">${esc(p.str)}<span class="pr-old">was ${fmt(p.old)}</span></div>
-    </div>`).join('');
-
-  const pumpChips = [1,2,3,4,5,6,7,8,9,10].map(n =>
-    `<button class="pump ${s.pump===n?'sel':''}" data-v="${n}" onclick="setPump(${n})">${n}</button>`).join('');
-
-  document.getElementById('app').innerHTML = `
-    <div class="sum-wrap">
-      <div class="sum-burst">
-        <svg width="120" height="120" viewBox="0 0 120 120">
-          <circle class="burst-ring" cx="60" cy="60" r="52" fill="none" stroke="var(--win)" stroke-width="4"
-            stroke-linecap="round" stroke-dasharray="327" stroke-dashoffset="327" transform="rotate(-90 60 60)"/>
-          <path class="burst-check" d="M38 61 L53 76 L83 46" fill="none" stroke="var(--win)" stroke-width="6"
-            stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="70" stroke-dashoffset="70"/>
-        </svg>
-      </div>
-      <div class="sum-title">Session complete</div>
-      <div class="sum-sub">${esc(s.label)}</div>
-
-      <div class="sum-stats">
-        <div class="sum-stat s1"><div class="sum-num">${fmt(s.totalWork)}</div><div class="sum-lbl">Total work</div></div>
-        <div class="sum-stat s2"><div class="sum-num">${fmtMinutes(s.elapsed)}</div><div class="sum-lbl">Time</div></div>
-        <div class="sum-stat s3"><div class="sum-num">${s.prs.length}</div><div class="sum-lbl">New peaks</div></div>
-      </div>
-
-      <div class="sum-line s4"><span>Started ${fmtTimeOfDay(s.startedAt)}</span><span>Finished ${fmtTimeOfDay(s.endedAt)}</span></div>
-      <div class="sum-line s4"><span>${s.setCount} sets logged</span><span>${s.exLogged} of ${s.exTotal} lifts</span></div>
-      <div class="sum-line s4"><span>Targets beaten</span><span style="color:var(--win)">${s.beaten}</span></div>
-      <div class="sum-line s4 score"><span>Points this session</span><span id="sumScore">${typeof previewScore === 'function' ? fmt(previewScore()) : '—'}</span></div>
-
-      ${s.prs.length ? `<div class="sect-label s5" style="margin-top:22px">★ New Peaks</div>
-        <div class="pr-card s5">${prRows}</div>` : ''}
-
-      <div class="sect-label s5" style="margin-top:22px">Check-in <span class="opt">optional</span></div>
-      <div class="set-card s5">
-        ${ciRow('Energy', 'energy', [[1,'1'],[2,'2'],[3,'3'],[4,'4'],[5,'5']], 'exhausted to excellent')}
-        ${ciRow('Difficulty', 'difficulty', [['easy','Easy'],['moderate','Moderate'],['hard','Hard'],['max','Maximum']])}
-        ${ciRow('Performance', 'performance', [['stronger','Stronger'],['expected','As expected'],['weaker','Weaker']])}
-        ${ciToggle('hungover', 'Hungover', 'marks the session without changing the answer above')}
-        ${ciRow('Feeling after', 'feeling', [['good','Good'],['exhausted','Exhausted'],['pain','Pain / discomfort']])}
-      </div>
-
-      <div class="sect-label s5" style="margin-top:22px">Rate the pump <span class="opt">optional</span></div>
-      <div class="pump-row s5">${pumpChips}</div>
-
-      <button class="btn-primary s6" style="margin-top:22px" onclick="lockItIn()">Lock it in</button>
-      <button class="mini-link s6" onclick="go('session')">Back to the session</button>
-      <div style="height:40px"></div>
-    </div>`;
-}
-
-/* One tap each, nothing required. Tapping a selected chip clears it. */
-function ciRow(label, field, opts, hint){
-  const cur = (summaryData.checkin || {})[field];
-  const chips = opts.map(([v,txt]) =>
-    `<button class="chip ci ${cur===v?'sel':''}" data-f="${field}" data-v="${esc(String(v))}"
-      onclick="setCheckin('${field}',${typeof v==='number'?v:`'${v}'`})">${esc(txt)}</button>`
-  ).join('');
-  return `<div class="ci-block">
-    <div class="ci-label">${esc(label)}${hint?`<small>${esc(hint)}</small>`:''}</div>
-    <div class="chip-row tight">${chips}</div>
-  </div>`;
-}
-
-/* Re-rendering the whole summary on every tap restarted its staggered
-   entrance animation, so each chip press blanked the screen and faded it back
-   in. Only the chips that changed are repainted now. */
-function paintChips(sel, isOn){
-  document.querySelectorAll(sel).forEach(el => {
-    el.classList.toggle('sel', isOn(el));
-  });
-}
-
-/* Sits under Performance but toggles on its own, so a session can be both
-   weaker than expected and hungover. Those two together are the whole point:
-   the dip and its reason, side by side. */
-function ciToggle(field, label, hint){
-  const on = !!(summaryData.checkin || {})[field];
-  return `<div class="ci-block">
-    <button class="chip ci solo ${on?'sel':''}" data-f="${field}" data-v="1"
-      onclick="toggleCheckin('${field}')">${esc(label)}</button>
-    <span class="ci-hint">${esc(hint)}</span>
-  </div>`;
-}
-
-function toggleCheckin(field){
-  summaryData.checkin = summaryData.checkin || {};
-  if(summaryData.checkin[field]) delete summaryData.checkin[field];
-  else summaryData.checkin[field] = true;
-  const on = !!summaryData.checkin[field];
-  paintChips('.chip.ci[data-f="'+field+'"]', () => on);
-  if(typeof paintScore === 'function') paintScore();
-}
-
-function setCheckin(field, v){
-  summaryData.checkin = summaryData.checkin || {};
-  if(summaryData.checkin[field] === v) delete summaryData.checkin[field];
-  else summaryData.checkin[field] = v;
-  const cur = summaryData.checkin[field];
-  paintChips('.chip.ci[data-f="'+field+'"]', el => String(el.dataset.v) === String(cur));
-  if(typeof paintScore === 'function') paintScore();
-}
-
-function setPump(n){
-  summaryData.pump = (summaryData.pump === n) ? null : n;
-  paintChips('.pump', el => Number(el.dataset.v) === summaryData.pump);
-  if(typeof paintScore === 'function') paintScore();
-}
-
-function lockItIn(){
-  const s = summaryData;
-  const sess = S.sessions[s.key];
-  sess.done = true;
-  sess.finishedAt = s.endedAt;
-  if(s.pump) sess.pump = s.pump;
-  if(s.checkin && Object.keys(s.checkin).length) sess.checkin = s.checkin;
-  markWorkoutDay();
-  touchStreak();
-  save();
-  advanceDay();
-  summaryData = null;
-  buzz([200,80,200]);
-  toast('Session locked in','the bar just moved','green');
-  setTimeout(backHome, 600);
-}
-
-/* ============ EXPORT / IMPORT ============ */
-
-function exportData(){
-  closeSync();
-  const payload = { app:'YouVsYou', version:3, exported_at:new Date().toISOString(), state:S };
-  const blob = new Blob([JSON.stringify(payload,null,2)], { type:'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = 'YouVsYou-backup-'+today()+'.json';
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('Backup downloaded','keep it somewhere safe','green');
-}
-function triggerImport(){ closeSync(); const el = document.getElementById('importFile'); if(el) el.click(); }
-function handleImport(evt){
-  const file = evt.target.files && evt.target.files[0];
-  if(!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try{
-      const parsed = JSON.parse(reader.result);
-      const incoming = parsed.state || parsed;
-      if(!incoming || typeof incoming !== 'object' || !incoming.sessions) throw new Error('not a backup');
-      confirmImport(incoming);
-    }catch(e){ toast('That file will not load','not a valid backup','peak'); }
-    evt.target.value = '';
-  };
-  reader.readAsText(file);
-}
-function confirmImport(incoming){
-  const count = Object.keys(incoming.sessions || {}).length;
-  const m = document.createElement('div');
-  m.className = 'modal-bg'; m.id = 'impModal';
-  m.innerHTML = `<div class="modal">
-    <div class="modal-title">Restore this backup?</div>
-    <div class="modal-sub">${count} sessions, ${(incoming.bw||[]).length} bodyweight entries. This replaces everything currently in the app and pushes the result to the server.</div>
-    <div class="modal-row">
-      <button class="modal-btn cancel" onclick="closeImp()">Cancel</button>
-      <button class="modal-btn save" onclick="doImport()">Restore</button>
-    </div></div>`;
-  document.body.appendChild(m);
-  window.__pendingImport = incoming;
-  m.addEventListener('click', e => { if(e.target === m) closeImp(); });
-}
-function closeImp(){ const m = document.getElementById('impModal'); if(m) m.remove(); window.__pendingImport = null; }
-function doImport(){
-  const incoming = window.__pendingImport;
-  if(!incoming) return closeImp();
-  S = migrate(incoming);
-  closeImp(); save(); pushRemote(); render();
-  toast('Backup restored','your numbers are back','green');
-}
-
-/* ============ SHARED UI ============ */
-
-let toastTimer = null;
-function toast(main, sub, kind){
-  const t = document.getElementById('toast');
-  if(!t) return;
-  t.className = 'toast show ' + (kind || '');
-  t.innerHTML = esc(main) + (sub ? '<small>'+esc(sub)+'</small>' : '');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2400);
-}
-function buzz(pattern){
-  try{ if(navigator.vibrate) navigator.vibrate(pattern || 200); }catch(e){}
-}
+function saveNum(k, id, lo, hi){ const v = numVal(id); if(v === null || v < lo || v > hi){ toast('Out of range',lo + ' to ' + hi,'peak'); render(); return; } S.set[k] = v; save(); }
+function savePts(k){ const v = numVal('pt_' + k); if(v === null || v < 0 || v > 5000){ render(); return; } S.set.points = Object.assign({}, S.set.points, { [k]:Math.round(v) }); save(); toast('Saved','from the next session on','green'); }
+function mergeLift(a, b){ S.alias[a] = { to:b }; save(); render(); toast('Joined','history now counts together','green'); }
+function setUnit(u){ if(unit() === u) return; S.set.units = u; save(); render(); }
+function convFrom(src){ const a = numVal(src === 'lb' ? 'cvLb' : 'cvKg'), o = src === 'lb' ? 'cvKg' : 'cvLb'; $(o).value = a === null ? '' : YC.r1(YC.fromKg(YC.toKg(a, src), src === 'lb' ? 'kg' : 'lb')); }
 
 /* ============ BOOT ============ */
 
-function flushPending(){
-  if(!pass || offlineMode) return;
-  clearTimeout(saveTimer);
-  pushRemote();
-}
-document.addEventListener('visibilitychange', () => {
-  if(document.visibilityState === 'hidden') flushPending();
-  else if(pass && !offlineMode && (syncStatus === 'offline' || syncStatus === 'saving')) pushRemote();
-});
+document.addEventListener('visibilitychange', () => { if(loadProblem) return; if(document.visibilityState === 'hidden') flushPending(); else if(pass && !offlineMode) refreshFromServer(); });
 window.addEventListener('pagehide', flushPending);
+window.addEventListener('online', () => { if(pass && !offlineMode) refreshFromServer(); });
+/* Coming back to the app picks up anything another device saved. */
+function refreshFromServer(){ const r = REV; syncNow().then(() => { if(REV !== r && view === 'home') render(); }); }
 
-if(!pass){ view = 'gate'; render(); }
-else { render(); bootSync(); }
+function renderLoadProblem(){
+  paint(`<div class="gate"><div class="gate-title">Your data is safe, but it did not open</div><div class="gate-sub">Nothing has been changed or uploaded. Download the copy on this phone, then send it to whoever is fixing the app.<br><br>${esc(loadProblem.msg)}</div>
+    <button class="btn-primary" onclick="saveFile('YouVsYou-rescue-' + today() + '.json', loadProblem.raw, 'application/json')">Download my data</button><button class="mini-link" onclick="location.reload()">Try again</button></div>`);
+}
+function bootApp(){
+  initState();
+  if(loadProblem){ offlineMode = true; view = 'stop'; renderLoadProblem(); return; }
+  localSave();
+  if(!pass){ view = 'gate'; render(); return; }
+  render();
+  syncNow().then(r => { if(r.reason === 'unauthorized'){ pass = ''; try{ localStorage.removeItem(PASS_KEY); }catch(e){} view = 'gate'; } if(view === 'home' || view === 'gate') render(); });
+}
