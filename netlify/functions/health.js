@@ -31,7 +31,7 @@ export default async () => {
   const out = {
     ok: true,
     service: "youvsyou",
-    version: "4.0.1",
+    version: "4.0.3",
     time: new Date().toISOString(),
     node: typeof process !== "undefined" && process.version ? process.version : "unknown",
     passcodeSet: !!process.env.YVY_PASSCODE,

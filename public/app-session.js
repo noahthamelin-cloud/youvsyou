@@ -50,7 +50,6 @@ function renderSession(){
         <button class="unit-chip" onclick="toggleUnits()">${unit().toUpperCase()}</button><div class="meter-pct" id="pct"></div>
       </div><div class="meter-bar"><div class="meter-fill" id="fill"></div></div></div>
     ${ids.map((id,i) => exCard(s, id, i, ids.length, em)).join('')}
-    ${s.done ? '' : curPlanFor().filter(x => ids.indexOf(x) === -1).map(x => `<button class="addset" onclick="picking={mode:'add'};picked('${x}')">+ Optional extra: ${esc(exName(x))}</button>`).join('')}
     <button class="addset" onclick="pickExercise('add')">+ Add an exercise</button>
     <div style="height:170px"></div>
     <div class="finish-bar"><div id="restBar"></div><button class="btn-primary" id="finishBtn" onclick="${s.done ? 'doneEditing()' : 'finishSession()'}">Finish session</button></div>`);
@@ -255,13 +254,12 @@ function skipEx(id){ const s = curSess(); snapshot(s); s.order = orderOf(s).filt
 let picking = null;
 function pickExercise(mode, id){ picking = { mode, id }; modal(`<div class="modal-title">${mode==='swap'?'Swap ' + esc(exName(id)):'Add an exercise'}</div><input class="modal-inp sm" id="pkQ" placeholder="search" oninput="drawPick()"><div class="pick" id="pkL"></div>${closeBtn('Cancel')}`); drawPick(); }
 function drawPick(){
-  const q = val('pkQ').toLowerCase(), src = picking.id ? ex(picking.id) : null, day = curPlanFor(picking);
+  const q = val('pkQ').toLowerCase(), src = picking.id ? ex(picking.id) : null;
   let l = allExercises().filter(i => i !== picking.id).map(ex).filter(e => e.name.toLowerCase().indexOf(q) !== -1);
-  const sc = e => (src ? e.p.filter(m => src.p.indexOf(m) !== -1).length * 3 + (e.cat === src.cat ? 1 : 0) : (day.indexOf(e.id) !== -1 ? 9 : 0)) + Math.min(2, perfs(e.id).length);
+  const sc = e => (src ? e.p.filter(m => src.p.indexOf(m) !== -1).length * 3 + (e.cat === src.cat ? 1 : 0) : 0) + Math.min(2, perfs(e.id).length);
   l.sort((a,b) => sc(b) - sc(a) || (a.name < b.name ? -1 : 1));
   $('pkL').innerHTML = l.slice(0,40).map(e => `<button class="row-btn" onclick="picked('${e.id}')"><span>${esc(e.name)}</span><span class="row-go">${e.p.map(m => MUSCLES[m]).join(', ')}</span></button>`).join('') + (q.length > 2 ? `<button class="row-btn" onclick="newExercise()"><span>Create "${esc(val('pkQ'))}"</span><span class="row-go">new</span></button>` : '');
 }
-function curPlanFor(){ if(view !== 'session') return []; const s = curSess(), d = PROGRAMS[s.prog] && PROGRAMS[s.prog].days && PROGRAMS[s.prog].days[s.dayIdx]; return d && d.extra ? d.extra : []; }
 function newExercise(){ const name = val('pkQ').trim().slice(0,50); if(!name) return; const id = newId('X').toUpperCase().replace(/-/g,'_'), src = picking.id ? ex(picking.id) : null; S.exCfg[id] = { custom:{ id, name, load:src ? src.load : 'stack', cat:src ? src.cat : 'iso', p:src ? src.p : [], s:src ? src.s : [], dbs:src ? src.dbs : 1, uni:src ? src.uni : false } }; save(); picked(id); }
 function picked(nid){
   const p = picking; closeModal(); if(p.mode === 'edit'){ editPicked(nid); return; }

@@ -17,9 +17,8 @@ const V2 = [
     R('HIP_ADDUCTOR',2,'12-15'), R('BACK_EXT_GLUTE',3,'10-15'), R('SEATED_CALF',3,'10-15') ]},
   { dayId:'REC_1', name:'Recovery', focus:'Core + mobility', emphasis:'recovery', priority:'Deliberately gentle after Legs A. Full rest is a valid option.', circuit:'mobility', cardio:{ label:'Comfortable incline walk or cycling', mins:'20-30' }, ex:[] },
   { dayId:'PUSH_B', name:'Push B', focus:'Upper chest growth', emphasis:'hypertrophy', priority:'Incline barbell first while you are fresh.', ex:[
-    R('BB_INCLINE_BENCH',3,'8-12'), R('BB_FLAT_BENCH',2,'8-12'), R('DB_INCLINE_PRESS',3,'8-12'), R('PEC_DECK',2,'12-15'),
-    R('DB_SHOULDER_PRESS',2,'8-12'), R('CABLE_LATERAL',3,'12-20'), R('CABLE_OH_TRI',3,'10-15'), R('ROPE_PRESSDOWN',2,'12-15') ],
-    extra:['CABLE_TRI_1A'] },
+    R('BB_INCLINE_BENCH',3,'8-12'), R('BB_FLAT_BENCH',2,'8-12'), R('DB_INCLINE_PRESS',3,'8-12'), R('DB_SHOULDER_PRESS',2,'8-12'),
+    R('PEC_DECK',2,'12-15'), R('CABLE_LATERAL',3,'12-20'), R('CABLE_OH_TRI',3,'10-15'), R('ROPE_PRESSDOWN',2,'12-15'), R('CABLE_TRI_1A',2,'12-15') ]},
   { dayId:'PULL_B', name:'Pull B', focus:'Back and arm growth', emphasis:'hypertrophy', priority:'Lat width, upper back and fuller biceps. Keep back extensions controlled.', ex:[
     R('NG_PULLDOWN',3,'10-12'), R('CABLE_ROW_1A',3,'10-12'), R('SA_PULLDOWN',2,'12-15'), R('MC_REAR_FLY',3,'12-20'),
     R('MC_PREACHER',3,'10-12'), R('CABLE_HAMMER',2,'12-15'), R('EZ_CURL',2,'10-15'), R('BACK_EXT_45',2,'12-15') ]},

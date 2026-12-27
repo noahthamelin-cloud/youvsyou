@@ -6,7 +6,7 @@
    record by record and neither one can wipe the other.
    ============================================================ */
 
-const APP_VERSION = '4.0.1';
+const APP_VERSION = '4.0.3';
 const OLD_KEY   = 'yvy_state_v2';      // v3 data. Read once, never written again: it is the on-device safety copy.
 const LOCAL_KEY = 'yvy_state_v5';
 const SYNC_KEY  = 'yvy_sync';

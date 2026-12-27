@@ -1,6 +1,6 @@
 # You vs You v4.0: The Complete Athlete Update
 
-**Build 4.0.1, 25 December 2026.** The first v4.0 build missed 20 requirements of the brief. A line-by-line audit found them and they are built here. Not yet deployed, and not yet run against Noah's real data (see section 12).
+**Build 4.0.3, 27 December 2026.** Two Push B changes at Noah's request: single-arm cable triceps extension (2 x 12-15) is the last lift, and seated DB shoulder press moves to straight after incline DB press so both use one bench. The first v4.0 build missed 20 requirements of the brief. A line-by-line audit found them and they are built here. Not yet deployed, and not yet run against Noah's real data (see section 12).
 
 ## 1. What was built
 
@@ -64,7 +64,7 @@ See the totals at the end of this file. The set covers the maths table in the br
 
 ## 8. Program
 
-Push A 24, Pull A 23, Legs A 20, Push B 20, Pull B 20, Legs B 20. Total 127.
+Push A 24, Pull A 23, Legs A 20, Push B 22, Pull B 20, Legs B 20. Total 129. Push B ends with single-arm cable triceps extension, 2 x 12-15, the same as Push A. It was an optional extra in the brief and is now planned.
 
 ## 9. Unsettled history
 
@@ -103,6 +103,6 @@ Listed in the app under Settings, "Old records I could not settle". Six old-prog
 
 ```
 Maths: 40 passed, 0 failed
-App: 233 passed, 0 failed
+App: 237 passed, 0 failed
 Server: 24 passed, 0 failed
 ```

@@ -54,7 +54,7 @@ function dayPlan(pid, idx, raw){
   }
   const P = PROGRAMS[pid], b = P.days[idx], ed = S.progEdits[pid + ':' + b.dayId];
   const list = (ed ? ed.ex : b.ex).map(e => Object.assign({}, e, { id:rid(e.id) }));
-  return { pid, idx, dayId:b.dayId, name:b.name, focus:b.focus, emphasis:b.emphasis, priority:b.priority, circuit:b.circuit || null, cardio:b.cardio || null, extra:b.extra || [],
+  return { pid, idx, dayId:b.dayId, name:b.name, focus:b.focus, emphasis:b.emphasis, priority:b.priority, circuit:b.circuit || null, cardio:b.cardio || null,
     label:'Day ' + (idx+1) + ' · ' + b.focus, sub:P.short + ' · Day ' + (idx+1) + ' of 8', ex:applyDeload(list, raw), pv:progVersion(pid) };
 }
 function curPlan(){ return isPPL() ? dayPlan(prog(), Math.min(Math.max(S.pos.ppl.d|0, 0), 7)) : dayPlan('foundation'); }
